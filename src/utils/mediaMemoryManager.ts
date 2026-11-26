@@ -845,6 +845,48 @@ export function pruneOldTurnAttachedImages(
   };
 }
 
+/**
+ * Applies `pruneOldTurnAttachedImages` across a keyed Turn[] dictionary
+ * (such as `companionStories`) while preserving unchanged map entries by reference.
+ */
+export function pruneTurnsMapAttachedImages(
+  storiesMap: Record<string, Turn[]> | undefined,
+  options?: { keepLatestPages?: number; releaseMedia?: boolean },
+): {
+  stories: Record<string, Turn[]>;
+  changed: boolean;
+  prunedImagesCount: number;
+  freedBytes: number;
+} {
+  if (!storiesMap || typeof storiesMap !== 'object') {
+    return {
+      stories: {},
+      changed: false,
+      prunedImagesCount: 0,
+      freedBytes: 0,
+    };
+  }
+  let changed = false;
+  let prunedImagesCount = 0;
+  let freedBytes = 0;
+  const nextStories: Record<string, Turn[]> = {};
+  for (const [key, list] of Object.entries(storiesMap)) {
+    const res = pruneOldTurnAttachedImages(list || [], options);
+    nextStories[key] = res.turns;
+    if (res.changed) {
+      changed = true;
+      prunedImagesCount += res.prunedImagesCount;
+      freedBytes += res.freedBytes;
+    }
+  }
+  return {
+    stories: changed ? nextStories : storiesMap,
+    changed,
+    prunedImagesCount,
+    freedBytes,
+  };
+}
+
 export async function hydrateTurnsMediaForExport(
   turns: Turn[],
   options?: { pruneOldAttachedPages?: number },
@@ -952,14 +994,17 @@ function collectTurnMediaRefs(turns: Turn[] | undefined, into: Set<string>): voi
   }
 }
 
+type ReferencedPhoneShape = {
+  posts?: Array<{ imageData?: string; authorAvatarData?: string }>;
+  contacts?: Array<{ avatarData?: string }>;
+  musicReleases?: Array<{ coverAvatarData?: string }>;
+  trendingVideos?: Array<{ thumbnailData?: string }>;
+  newsArticles?: Array<{ thumbnailData?: string }>;
+  wallpaper?: { customImageData?: string };
+};
+
 function collectPhoneMediaRefs(
-  phone:
-    | {
-        posts?: Array<{ imageData?: string; authorAvatarData?: string }>;
-        contacts?: Array<{ avatarData?: string }>;
-      }
-    | null
-    | undefined,
+  phone: ReferencedPhoneShape | null | undefined,
   into: Set<string>,
 ): void {
   if (!phone) return;
@@ -980,40 +1025,52 @@ function collectPhoneMediaRefs(
       }
     }
   }
+  if (Array.isArray(phone.musicReleases)) {
+    for (const rel of phone.musicReleases) {
+      if (rel?.coverAvatarData && isMediaRef(rel.coverAvatarData)) {
+        into.add(extractMediaKey(rel.coverAvatarData));
+      }
+    }
+  }
+  if (Array.isArray(phone.trendingVideos)) {
+    for (const item of phone.trendingVideos) {
+      if (item?.thumbnailData && isMediaRef(item.thumbnailData)) {
+        into.add(extractMediaKey(item.thumbnailData));
+      }
+    }
+  }
+  if (Array.isArray(phone.newsArticles)) {
+    for (const article of phone.newsArticles) {
+      if (article?.thumbnailData && isMediaRef(article.thumbnailData)) {
+        into.add(extractMediaKey(article.thumbnailData));
+      }
+    }
+  }
+  if (
+    phone.wallpaper?.customImageData &&
+    isMediaRef(phone.wallpaper.customImageData)
+  ) {
+    into.add(extractMediaKey(phone.wallpaper.customImageData));
+  }
 }
 
 /**
  * Collects every `idb-media://` key still referenced by active turns, save slots,
- * companion story archives, Showbiz phone posts, checkpoint, or lobby background
- * so garbage collection never deletes live user media.
+ * companion story archives, Showbiz phone posts/music covers/news thumbnails, checkpoint,
+ * or lobby background so garbage collection never deletes live user media.
  */
 export function collectReferencedMediaKeys(state: {
   turns?: Turn[];
   slots?: Array<{
     turns?: Turn[];
-    showbizPhone?: {
-      posts?: Array<{ imageData?: string; authorAvatarData?: string }>;
-      contacts?: Array<{ avatarData?: string }>;
-    };
+    showbizPhone?: ReferencedPhoneShape;
   }>;
   companionStories?: Record<string, Turn[]>;
-  companionPhones?: Record<
-    string,
-    {
-      posts?: Array<{ imageData?: string; authorAvatarData?: string }>;
-      contacts?: Array<{ avatarData?: string }>;
-    }
-  >;
-  showbizPhone?: {
-    posts?: Array<{ imageData?: string; authorAvatarData?: string }>;
-    contacts?: Array<{ avatarData?: string }>;
-  };
+  companionPhones?: Record<string, ReferencedPhoneShape>;
+  showbizPhone?: ReferencedPhoneShape;
   checkpoint?: {
     turns?: Turn[];
-    showbizPhone?: {
-      posts?: Array<{ imageData?: string; authorAvatarData?: string }>;
-      contacts?: Array<{ avatarData?: string }>;
-    };
+    showbizPhone?: ReferencedPhoneShape;
   } | null;
   lobbyBgDataUrl?: string;
 }): Set<string> {

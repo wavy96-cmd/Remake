@@ -1,4 +1,6 @@
 import {
+  memo,
+  startTransition,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -560,7 +562,7 @@ interface ChatViewProps {
   onUpdateShowbizPhoneAiConfig?: (nextConfig: ShowbizPhoneApiConfig) => void;
 }
 
-function TurnAttachedImageItem({
+const TurnAttachedImageItem = memo(function TurnAttachedImageItem({
   source,
   index,
   total,
@@ -721,9 +723,9 @@ function TurnAttachedImageItem({
       </button>
     </div>
   );
-}
+});
 
-export function ChatView({
+export const ChatView = memo(function ChatView({
   appState,
   turns,
   currentPage,
@@ -1389,7 +1391,9 @@ export function ChatView({
         invalidateActiveRestore();
       }
       activeUtilityRef.current = panel;
-      setActiveUtility(panel);
+      startTransition(() => {
+        setActiveUtility(panel);
+      });
       window.scrollTo({ top: 0, behavior: 'auto' });
     },
     [invalidateActiveRestore],
@@ -1397,8 +1401,64 @@ export function ChatView({
 
   const closeUtilityScreen = useCallback(() => {
     setUtilityMenuOpen(false);
-    setActiveUtility('none');
+    activeUtilityRef.current = 'none';
+    startTransition(() => {
+      setActiveUtility('none');
+    });
   }, []);
+
+  const handlePhonePanelUpdate = useCallback(
+    (updater: (prev: ShowbizPhoneState) => ShowbizPhoneState) => {
+      onUpdateShowbizPhone?.(updater);
+    },
+    [onUpdateShowbizPhone],
+  );
+
+  const handlePhonePanelUpdateAiConfig = useCallback(
+    (nextCfg: ShowbizPhoneApiConfig) => {
+      onUpdateShowbizPhoneAiConfig?.(nextCfg);
+    },
+    [onUpdateShowbizPhoneAiConfig],
+  );
+
+  const handleBridgeShowbizToStory = useCallback(
+    (storyPrompt: string, options?: { autoSend?: boolean }) => {
+      const cleanPrompt = String(storyPrompt || '').trim();
+      if (!cleanPrompt) return;
+      if (options?.autoSend) {
+        closeUtilityScreen();
+        if (!isGenerating) {
+          onSendTurn(cleanPrompt);
+          onNotify?.(
+            'Đã đưa nội dung từ Điện thoại Showbiz vào truyện chính và gửi thẳng tới model chính văn.',
+            'info',
+          );
+          return;
+        }
+        const curDraft = newTurnTextRef.current.trim();
+        const nextVal = curDraft ? `${curDraft}\n\n${cleanPrompt}` : cleanPrompt;
+        setNewTurnText(nextVal);
+        newTurnTextRef.current = nextVal;
+        onNotify?.(
+          'Model chính văn đang tạo lượt hiện tại — đã chèn sẵn vào khung nhập truyện để gửi ngay khi xong.',
+          'info',
+        );
+        requestAnimationFrame(() => newTurnInputRef.current?.focus());
+        return;
+      }
+      const curDraft = newTurnTextRef.current.trim();
+      const nextVal = curDraft ? `${curDraft}\n\n${cleanPrompt}` : cleanPrompt;
+      setNewTurnText(nextVal);
+      newTurnTextRef.current = nextVal;
+      closeUtilityScreen();
+      onNotify?.(
+        'Đã đưa bài đăng MXH sang khung nhập truyện. Bạn có thể chỉnh nhẹ hoặc bấm Gửi ngay.',
+        'info',
+      );
+      requestAnimationFrame(() => newTurnInputRef.current?.focus());
+    },
+    [closeUtilityScreen, isGenerating, onNotify, onSendTurn],
+  );
 
   const isUtilityScreenOpen = activeUtility !== 'none';
 
@@ -2195,31 +2255,32 @@ export function ChatView({
     [turns, safePage],
   );
 
-  const presentSceneCharacters = useMemo(
-    () =>
-      resolveScenePresentCharacters({
-        currentTurn,
-        recentTurns: recentTurnsForSuggestions,
-        npcs,
-        portraitBank,
-        memoryConfig,
-        mcName,
-        mcPronoun,
-        mcAbsentAtStart,
-      }),
-    [
+  const presentSceneCharacters = useMemo(() => {
+    if (!suggestionsOpen || isUtilityScreenOpen) return [];
+    return resolveScenePresentCharacters({
       currentTurn,
-      recentTurnsForSuggestions,
+      recentTurns: recentTurnsForSuggestions,
       npcs,
       portraitBank,
       memoryConfig,
       mcName,
       mcPronoun,
       mcAbsentAtStart,
-    ],
-  );
+    });
+  }, [
+    suggestionsOpen,
+    isUtilityScreenOpen,
+    currentTurn,
+    recentTurnsForSuggestions,
+    npcs,
+    portraitBank,
+    memoryConfig,
+    mcName,
+    mcPronoun,
+    mcAbsentAtStart,
+  ]);
 
-  // Chỉ hiển thị gợi ý do AI sinh ra — tuyệt đối không chèn hay fallback về bộ gợi ý mẫu cứng hệ thống.
+  // Chỉ hiển thị gợi ý do AI sinh ra theo yêu cầu người chơi — tuyệt đối không có gợi ý hệ thống sẵn hay tự chèn cuối lượt.
   const displayedSuggestions = useMemo(() => {
     if (!suggestionsOpen) return [] as TurnSuggestionItem[];
     return aiSuggestions;
@@ -2291,65 +2352,14 @@ export function ChatView({
     ],
   );
 
-  // Tự động sinh gợi ý mới bằng Slot Model Gợi ý lượt đi (hoặc fallback model chính nếu slot trống)
-  // ngay sau khi lượt kể chuyện/trả lời hoàn tất. Nếu lỗi, ẩn/để trống gọn gàng, không fallback mẫu cứng.
+  // Giữ nhịp tự nhiên: không tự động chạy gọi AI gợi ý nền sau mỗi lượt truyện;
+  // người chơi tự mở ngăn Gợi ý và bấm "AI gợi ý" khi cần, hoặc tự nhập tình huống theo mạch truyện.
   useEffect(() => {
-    const prevGen = wasGeneratingRef.current;
     wasGeneratingRef.current = isGenerating;
-    if (!prevGen || isGenerating) return;
-    if (!hasProxyConfigured || genStatus.isErr) return;
-    if (!currentTurnAssistantText) return;
-    const completedSig = currentTurnSignature;
-    if (autoSuggestedTurnSigRef.current === completedSig) return;
-    autoSuggestedTurnSigRef.current = completedSig;
-
-    const timer = window.setTimeout(() => {
-      if (latestSuggestionSigRef.current !== completedSig) return;
-      void handleTriggerAiSuggestions({
-        modeOverride: 'replace',
-        silentOnError: true,
-        targetPage: safePage,
-        expectedSignature: completedSig,
-      });
-    }, 90);
-
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [
-    isGenerating,
-    hasProxyConfigured,
-    genStatus.isErr,
-    currentTurnAssistantText,
-    currentTurnSignature,
-    safePage,
-    handleTriggerAiSuggestions,
-  ]);
+  }, [isGenerating]);
 
   const handleToggleSuggestions = () => {
-    setSuggestionsOpen((prev) => {
-      const next = !prev;
-      if (
-        next &&
-        !isGenerating &&
-        !isGeneratingSuggestions &&
-        aiSuggestions.length === 0 &&
-        hasProxyConfigured &&
-        currentTurnAssistantText.length > 0 &&
-        autoSuggestedTurnSigRef.current !== currentTurnSignature
-      ) {
-        autoSuggestedTurnSigRef.current = currentTurnSignature;
-        window.setTimeout(() => {
-          void handleTriggerAiSuggestions({
-            modeOverride: 'replace',
-            silentOnError: true,
-            targetPage: safePage,
-            expectedSignature: currentTurnSignature,
-          });
-        }, 0);
-      }
-      return next;
-    });
+    setSuggestionsOpen((prev) => !prev);
   };
 
   const handleSelectSuggestionCard = (text: string) => {
@@ -2437,79 +2447,141 @@ export function ChatView({
   return (
     <section className="space-y-3.5">
       {isUtilityScreenOpen && utilityScreenMeta ? (
-        <div className="space-y-3.5">
-          {/* Dedicated Sub-Screen Sticky Header with Direct Return to Story */}
-          <div className="ark-nav-surface sticky top-2 z-30 space-y-2.5 rounded-2xl border p-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={closeUtilityScreen}
-                  title="Quay lại thẳng trang truyện đang đọc (giữ nguyên trang và vị trí cuộn)"
-                  className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl bg-sky-500/20 px-3 text-xs font-semibold text-sky-100 ring-1 ring-inset ring-sky-400/40 shadow-[0_6px_16px_-8px_rgba(14,165,233,0.55)] transition-all hover:bg-sky-500/28 hover:text-white active:scale-[0.98] whitespace-nowrap"
-                >
-                  <ArrowLeft className="h-3.5 w-3.5 text-sky-300" />
-                  <span>Quay lại Truyện</span>
-                  {turns.length > 0 && (
-                    <span className="rounded-md bg-sky-400/20 px-1.5 py-0.5 text-[10px] font-bold text-sky-200 tabular-nums">
-                      Tr. {safePage + 1}
-                    </span>
-                  )}
-                </button>
+        <div
+          className={
+            activeUtility === 'showbiz_phone'
+              ? 'space-y-1.5 -mt-2 pt-[env(safe-area-inset-top,0px)]'
+              : 'space-y-3.5'
+          }
+        >
+          {/* Dedicated Sub-Screen Sticky Header (ultra-compact single row for Showbiz Phone so the iPhone bezel sits right up near the top bar) */}
+          {activeUtility === 'showbiz_phone' ? (
+            <div className="ark-nav-surface sticky top-1 z-30 flex items-center justify-between gap-1.5 rounded-xl border px-2 py-1.5">
+              <button
+                type="button"
+                onClick={closeUtilityScreen}
+                title="Quay lại thẳng trang truyện đang đọc (giữ nguyên trang và vị trí cuộn)"
+                className="inline-flex min-h-[32px] shrink-0 items-center gap-1 rounded-lg bg-sky-500/20 px-2.5 text-[11.5px] font-semibold text-sky-100 ring-1 ring-inset ring-sky-400/40 transition-all hover:bg-sky-500/28 hover:text-white active:scale-[0.98] whitespace-nowrap"
+              >
+                <ArrowLeft className="h-3.5 w-3.5 text-sky-300" />
+                <span>Quay lại Truyện</span>
+                {turns.length > 0 && (
+                  <span className="rounded bg-sky-400/20 px-1 py-0.5 text-[10px] font-bold text-sky-200 tabular-nums">
+                    Tr. {safePage + 1}
+                  </span>
+                )}
+              </button>
 
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <utilityScreenMeta.icon
-                      className={`h-4 w-4 shrink-0 ${utilityScreenMeta.accentClass}`}
-                    />
-                    <h2 className="truncate text-sm font-bold tracking-tight text-slate-50">
-                      {utilityScreenMeta.title}
-                    </h2>
-                  </div>
-                  <p className="truncate text-[11px] text-slate-400">
-                    {utilityScreenMeta.subtitle}
-                  </p>
-                </div>
+              <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-0.5">
+                {utilityQuickTabs.map((tab) => {
+                  const TabIcon = tab.icon;
+                  const active = activeUtility === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => {
+                        if (tab.id === 'image' && !storyImageConfig.enabled) {
+                          onUpdateStoryImageConfig({ enabled: true });
+                        }
+                        openUtilityScreen(tab.id);
+                      }}
+                      className={`inline-flex min-h-[30px] shrink-0 items-center gap-1 rounded-lg px-2 text-[10.5px] font-semibold ring-1 ring-inset transition-all whitespace-nowrap ${
+                        active
+                          ? 'bg-sky-500/22 text-sky-100 ring-sky-400/45'
+                          : 'bg-white/[0.04] text-slate-300 ring-white/[0.07] hover:bg-white/[0.09] hover:text-white'
+                      }`}
+                    >
+                      <TabIcon className="h-3 w-3 shrink-0" />
+                      <span>{tab.label}</span>
+                    </button>
+                  );
+                })}
               </div>
 
               <button
                 type="button"
                 onClick={() => onNavigate('config')}
-                className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-xl bg-white/[0.055] px-2.5 text-xs font-semibold text-slate-200 ring-1 ring-inset ring-white/[0.08] transition-colors hover:bg-white/[0.11] hover:text-white whitespace-nowrap"
+                title="Cài đặt"
+                className="inline-flex min-h-[32px] shrink-0 items-center gap-1 rounded-lg bg-white/[0.055] px-2 text-[11px] font-semibold text-slate-200 ring-1 ring-inset ring-white/[0.08] transition-colors hover:bg-white/[0.11] hover:text-white whitespace-nowrap"
               >
                 <Settings className="h-3.5 w-3.5 text-slate-300" />
-                <span>Cài đặt</span>
+                <span className="hidden sm:inline">Cài đặt</span>
               </button>
             </div>
-
-            {/* Quick Sub-Screen Switcher Strip */}
-            <div className="flex items-center gap-1.5 overflow-x-auto border-t border-white/[0.07] pt-2 pb-0.5">
-              {utilityQuickTabs.map((tab) => {
-                const TabIcon = tab.icon;
-                const active = activeUtility === tab.id;
-                return (
+          ) : (
+            <div className="ark-nav-surface sticky top-2 z-30 space-y-2.5 rounded-2xl border p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2.5">
                   <button
-                    key={tab.id}
                     type="button"
-                    onClick={() => {
-                      if (tab.id === 'image' && !storyImageConfig.enabled) {
-                        onUpdateStoryImageConfig({ enabled: true });
-                      }
-                      openUtilityScreen(tab.id);
-                    }}
-                    className={`inline-flex min-h-[32px] shrink-0 items-center gap-1.5 rounded-xl px-2.5 text-[11px] font-semibold ring-1 ring-inset transition-all whitespace-nowrap ${
-                      active
-                        ? 'bg-sky-500/20 text-sky-100 ring-sky-400/40'
-                        : 'bg-white/[0.04] text-slate-300 ring-white/[0.07] hover:bg-white/[0.09] hover:text-white'
-                    }`}
+                    onClick={closeUtilityScreen}
+                    title="Quay lại thẳng trang truyện đang đọc (giữ nguyên trang và vị trí cuộn)"
+                    className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl bg-sky-500/20 px-3 text-xs font-semibold text-sky-100 ring-1 ring-inset ring-sky-400/40 shadow-[0_6px_16px_-8px_rgba(14,165,233,0.55)] transition-all hover:bg-sky-500/28 hover:text-white active:scale-[0.98] whitespace-nowrap"
                   >
-                    <TabIcon className="h-3.5 w-3.5 shrink-0" />
-                    <span>{tab.label}</span>
+                    <ArrowLeft className="h-3.5 w-3.5 text-sky-300" />
+                    <span>Quay lại Truyện</span>
+                    {turns.length > 0 && (
+                      <span className="rounded-md bg-sky-400/20 px-1.5 py-0.5 text-[10px] font-bold text-sky-200 tabular-nums">
+                        Tr. {safePage + 1}
+                      </span>
+                    )}
                   </button>
-                );
-              })}
+
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <utilityScreenMeta.icon
+                        className={`h-4 w-4 shrink-0 ${utilityScreenMeta.accentClass}`}
+                      />
+                      <h2 className="truncate text-sm font-bold tracking-tight text-slate-50">
+                        {utilityScreenMeta.title}
+                      </h2>
+                    </div>
+                    <p className="truncate text-[11px] text-slate-400">
+                      {utilityScreenMeta.subtitle}
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => onNavigate('config')}
+                  className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-xl bg-white/[0.055] px-2.5 text-xs font-semibold text-slate-200 ring-1 ring-inset ring-white/[0.08] transition-colors hover:bg-white/[0.11] hover:text-white whitespace-nowrap"
+                >
+                  <Settings className="h-3.5 w-3.5 text-slate-300" />
+                  <span>Cài đặt</span>
+                </button>
+              </div>
+
+              {/* Quick Sub-Screen Switcher Strip */}
+              <div className="flex items-center gap-1.5 overflow-x-auto border-t border-white/[0.07] pt-2 pb-0.5">
+                {utilityQuickTabs.map((tab) => {
+                  const TabIcon = tab.icon;
+                  const active = activeUtility === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => {
+                        if (tab.id === 'image' && !storyImageConfig.enabled) {
+                          onUpdateStoryImageConfig({ enabled: true });
+                        }
+                        openUtilityScreen(tab.id);
+                      }}
+                      className={`inline-flex min-h-[32px] shrink-0 items-center gap-1.5 rounded-xl px-2.5 text-[11px] font-semibold ring-1 ring-inset transition-all whitespace-nowrap ${
+                        active
+                          ? 'bg-sky-500/20 text-sky-100 ring-sky-400/40'
+                          : 'bg-white/[0.04] text-slate-300 ring-white/[0.07] hover:bg-white/[0.09] hover:text-white'
+                      }`}
+                    >
+                      <TabIcon className="h-3.5 w-3.5 shrink-0" />
+                      <span>{tab.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Dedicated Sub-Screen Content: Character / NPC Portrait Bank */}
           {activeUtility === 'portraits' && (
@@ -2558,28 +2630,15 @@ export function ChatView({
             />
           )}
 
-          {/* Dedicated Sub-Screen Content: Showbiz Phone (DM / Group / MXH) */}
+          {/* Dedicated Sub-Screen Content: Showbiz Phone (DM / Group / MXH / Video & Nhạc / Tin tức / BXH / Ngân hàng) */}
           {activeUtility === 'showbiz_phone' && (
             <ShowbizPhonePanel
               state={appState}
-              onUpdatePhone={(updater) => onUpdateShowbizPhone?.(updater)}
-              onUpdatePhoneAiConfig={(nextCfg) =>
-                onUpdateShowbizPhoneAiConfig?.(nextCfg)
-              }
+              onUpdatePhone={handlePhonePanelUpdate}
+              onUpdatePhoneAiConfig={handlePhonePanelUpdateAiConfig}
               onUpdateMemory={onUpdateMemory}
-              onBridgeToStory={(storyPrompt) => {
-                const nextVal = newTurnText.trim()
-                  ? `${newTurnText.trim()}\n\n${storyPrompt}`
-                  : storyPrompt;
-                setNewTurnText(nextVal);
-                newTurnTextRef.current = nextVal;
-                closeUtilityScreen();
-                onNotify?.(
-                  'Đã đưa bài đăng MXH sang khung nhập truyện. Bạn có thể chỉnh nhẹ hoặc bấm Gửi ngay.',
-                  'info',
-                );
-                requestAnimationFrame(() => newTurnInputRef.current?.focus());
-              }}
+              onBridgeToStory={handleBridgeShowbizToStory}
+              onReturnToStory={closeUtilityScreen}
               onShowBanner={onNotify}
             />
           )}
@@ -5343,8 +5402,8 @@ export function ChatView({
             ) : (
               <div className="rounded-xl bg-white/[0.025] px-3 py-3 text-center text-xs text-slate-400 ring-1 ring-inset ring-white/[0.06]">
                 {!hasProxyConfigured
-                  ? 'Chưa cấu hình Proxy — hãy cấu hình Proxy để tự động sinh gợi ý từ AI.'
-                  : 'Chưa có gợi ý cho lượt này. Bấm "AI gợi ý" để sinh gợi ý bám sát cảnh hiện tại.'}
+                  ? 'Chưa cấu hình Proxy — hãy cấu hình Proxy nếu muốn dùng "AI gợi ý", hoặc tự nhập tình huống bên dưới.'
+                  : 'Không có gợi ý sẵn của hệ thống. Bấm "AI gợi ý" để nhờ AI gợi ý theo cảnh hiện tại, hoặc tự nhập tình huống bên dưới.'}
               </div>
             )}
           </div>
@@ -6230,4 +6289,4 @@ export function ChatView({
         )}
     </section>
   );
-}
+});

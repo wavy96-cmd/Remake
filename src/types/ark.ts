@@ -471,6 +471,143 @@ export interface ShowbizEconomyState {
   lastChartSummary?: string;
 }
 
+export type ShowbizTrendingCategory =
+  | 'music'
+  | 'drama'
+  | 'stage'
+  | 'variety'
+  | 'vlog'
+  | 'interview';
+
+export interface ShowbizTrendingItem {
+  id: string;
+  rank: number;
+  prevRank?: number;
+  title: string;
+  channelName: string;
+  channelHandle: string;
+  verified?: boolean;
+  channelSubscribers?: number;
+  channelInstaFollowers?: number;
+  category: ShowbizTrendingCategory;
+  viewsCount: number;
+  likesCount: number;
+  commentsCount: number;
+  durationLabel: string;
+  publishedLabel: string;
+  summary: string;
+  storyReason: string;
+  isMcRelated?: boolean;
+  releaseId?: string;
+  thumbnailData?: string;
+  accentGradient?: string;
+  updatedAt: number;
+  bridgedToStoryAt?: number;
+}
+
+export type ShowbizFanCommentTone =
+  | 'fan'
+  | 'stan'
+  | 'netizen'
+  | 'hater'
+  | 'critic'
+  | 'npc';
+
+export interface ShowbizMusicComment {
+  id: string;
+  authorName: string;
+  authorHandle: string;
+  tone: ShowbizFanCommentTone;
+  badgeLabel?: string;
+  text: string;
+  likes: number;
+  likedByMc?: boolean;
+  createdAt: number;
+  storyTimeLabel?: string;
+  isMc?: boolean;
+}
+
+export type ShowbizMusicReleaseType = 'single' | 'mv' | 'demo' | 'live' | 'ep';
+
+export interface ShowbizMusicRelease {
+  id: string;
+  title: string;
+  releaseType: ShowbizMusicReleaseType;
+  genre: string;
+  artistName: string;
+  artistHandle: string;
+  description: string;
+  /** Ảnh bìa dạng avatar thu gọn lưu riêng trong danh sách nhạc của Main — không bị dọn khi dọn ảnh tạm màn Truyện */
+  coverAvatarData?: string;
+  /** Prompt tạo ảnh bìa do AI viết (nếu có) */
+  coverPrompt?: string;
+  viewsCount: number;
+  likesCount: number;
+  sharesCount: number;
+  likedByMc?: boolean;
+  trendingRank?: number;
+  fanBuzzSummary?: string;
+  comments: ShowbizMusicComment[];
+  createdAt: number;
+  storyTimeLabel?: string;
+  lastRefreshedAt?: number;
+  bridgedToStoryAt?: number;
+}
+
+export type ShowbizNewsCategory =
+  | 'drama'
+  | 'interview'
+  | 'music'
+  | 'fashion'
+  | 'industry';
+
+export interface ShowbizNewsArticle {
+  id: string;
+  headline: string;
+  subheadline: string;
+  category: ShowbizNewsCategory;
+  sourceOutlet: string;
+  authorByline?: string;
+  publishedLabel: string;
+  readMinutes: number;
+  bodyParagraphs: string[];
+  relatedCharacters: string[];
+  quoteHighlight?: string;
+  thumbnailData?: string;
+  thumbnailPrompt?: string;
+  accentGradient?: string;
+  viewsCount: number;
+  isBreaking?: boolean;
+  createdAt: number;
+  bridgedToStoryAt?: number;
+}
+
+export interface ShowbizCreatorStats {
+  instaFollowers: number;
+  instaDelta?: number;
+  youtubeSubscribers: number;
+  youtubeDelta?: number;
+  fameTierLabel?: string;
+  lastSyncedAt?: number;
+}
+
+export interface ShowbizYoutubeChannelEntry {
+  id: string;
+  rank: number;
+  prevRank?: number;
+  name: string;
+  handle: string;
+  category: string;
+  subscribers: number;
+  subDelta?: number;
+  instaFollowers?: number;
+  isMain?: boolean;
+  isStoryNpc?: boolean;
+  verified?: boolean;
+  tierLabel?: string;
+  avatarData?: string;
+}
+
 export interface ShowbizPhoneState {
   contacts: ShowbizPhoneContact[];
   dmThreads: Record<string, ShowbizPhoneMessage[]>;
@@ -491,6 +628,19 @@ export interface ShowbizPhoneState {
   wallpaper?: ShowbizWallpaperConfig;
   /** Dữ liệu BXH Âm nhạc, Thị trường Chứng khoán/Coin và Ngân hàng & Kinh doanh riêng của từng save */
   economy?: ShowbizEconomyState;
+  /** Bảng Top Trending Video & Âm nhạc cập nhật theo thời gian thực trong game */
+  trendingVideos?: ShowbizTrendingItem[];
+  lastTrendingUpdatedAt?: number;
+  /** Danh sách nhạc / MV / Demo do Main đăng tải (mỗi bài lưu riêng ảnh bìa avatar & bình luận fan) */
+  musicReleases?: ShowbizMusicRelease[];
+  /** Báo & Tin tức Showbiz tự tổng hợp từ diễn biến truyện chính và MXH */
+  newsArticles?: ShowbizNewsArticle[];
+  lastNewsUpdatedAt?: number;
+  /** Chỉ số Follow Insta & Sub YouTube của tài khoản người cầm máy / Main, lưu bền vững theo từng save */
+  creatorStats?: ShowbizCreatorStats;
+  /** BXH Sub YouTube 20 kênh leo tháp (phân tầng sub từ tân binh tới top đầu), lưu bền vững theo save */
+  youtubeSubLeaderboard?: ShowbizYoutubeChannelEntry[];
+  lastYoutubeBoardUpdatedAt?: number;
 }
 
 export interface ReferenceComparisonResult {

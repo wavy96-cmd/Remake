@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -136,7 +136,7 @@ interface ConfigViewProps {
   onAttachSeedreamToChat: (imgUrl: string, caption: string) => void;
 }
 
-export function ConfigView({
+export const ConfigView = memo(function ConfigView({
   appState,
   config,
   storyImageConfig,
@@ -151,6 +151,22 @@ export function ConfigView({
   onDownloadImage,
   onAttachSeedreamToChat,
 }: ConfigViewProps) {
+  // Progressive mount so tapping "Cài đặt" paints Proxy & Model controls in <16ms on mobile
+  const [mountStage, setMountStage] = useState<0 | 1 | 2>(0);
+  useEffect(() => {
+    let raf1 = 0;
+    let timer2 = 0;
+    raf1 = window.requestAnimationFrame(() => {
+      setMountStage(1);
+      timer2 = window.setTimeout(() => {
+        setMountStage(2);
+      }, 24);
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.clearTimeout(timer2);
+    };
+  }, []);
   const [proxyUrl, setProxyUrl] = useState(config.proxyUrl || '');
   const [proxyKey, setProxyKey] = useState(config.proxyKey || '');
   const [showProxyKey, setShowProxyKey] = useState(false);
@@ -431,10 +447,12 @@ export function ConfigView({
 
   const comfyWorkflowAnalysis = useMemo(
     () =>
+      mountStage >= 2 &&
+      imageProvider === 'comfyui' &&
       comfyuiWorkflowJson.trim()
         ? analyzeComfyUiWorkflowJson(comfyuiWorkflowJson)
         : null,
-    [comfyuiWorkflowJson],
+    [mountStage, imageProvider, comfyuiWorkflowJson],
   );
 
   const appendSeedreamLog = (line: string) => {
@@ -444,12 +462,21 @@ export function ConfigView({
 
   const activeComfyWorkflow = useMemo(
     () =>
-      comfyuiWorkflows.find((wf) => wf.id === activeComfyuiWorkflowId) || null,
-    [activeComfyuiWorkflowId, comfyuiWorkflows],
+      imageProvider === 'comfyui'
+        ? comfyuiWorkflows.find((wf) => wf.id === activeComfyuiWorkflowId) ||
+          null
+        : null,
+    [imageProvider, activeComfyuiWorkflowId, comfyuiWorkflows],
   );
 
   const customJsonValidation = useMemo(() => {
-    if (customImageFormatMode !== 'custom_json') return null;
+    if (
+      mountStage < 2 ||
+      imageProvider !== 'custom' ||
+      customImageFormatMode !== 'custom_json'
+    ) {
+      return null;
+    }
     return renderCustomImageJsonPayload(customImageJsonTemplate, {
       prompt: 'sample prompt',
       negativePrompt: customImageNegativePrompt || 'lowres, blurry',
@@ -460,6 +487,8 @@ export function ConfigView({
       seed: 123456,
     });
   }, [
+    mountStage,
+    imageProvider,
     customImageFormatMode,
     customImageJsonTemplate,
     customImageNegativePrompt,
@@ -1748,7 +1777,18 @@ export function ConfigView({
     );
   };
 
+  const allAvailablePortraits = useMemo(() => {
+    if (mountStage < 2) return [];
+    return collectAllAvailablePortraits(appState);
+  }, [
+    mountStage,
+    appState.portraitBank?.portraits,
+    appState.companions,
+    appState.companionPortraits,
+  ]);
+
   const resolvedEnglishStudioPrompt = useMemo(() => {
+    if (mountStage < 2) return '';
     const activeStyle = resolveStoryImageStyle(
       storyImageConfig?.stylePreset,
       storyImageConfig?.customStyles,
@@ -1786,7 +1826,7 @@ export function ConfigView({
       storyImageConfig?.customStyles,
       storyImageConfig?.cameraAngle,
     );
-  }, [appState, seedreamPrompt, storyImageConfig]);
+  }, [mountStage, appState, seedreamPrompt, storyImageConfig]);
 
   const handleCopyStudioEnglishPrompt = async () => {
     try {
@@ -2477,7 +2517,9 @@ export function ConfigView({
         </div>
       </div>
 
-      {/* Dedicated Model Slots for Auxiliary AI Tasks */}
+      {/* Dedicated Model Slots for Auxiliary AI Tasks (progressive frame-2 mount) */}
+      {mountStage >= 1 && (
+      <>
       <div className="rounded-2xl bg-[#162032]/88 p-4 sm:p-5 ring-1 ring-white/[0.08] shadow-[0_12px_32px_-16px_rgba(2,8,23,0.68)] backdrop-blur-md">
         <div className="mb-3.5 flex flex-wrap items-start justify-between gap-2.5">
           <div className="min-w-0">
@@ -2801,8 +2843,11 @@ export function ConfigView({
           />
         </div>
       </div>
+      </>
+      )}
 
-      {/* Image Generation Engine: Seedream 5 Pro / ComfyUI Workflow API / Custom Image API */}
+      {/* Image Generation Engine: Seedream 5 Pro / ComfyUI Workflow API / Custom Image API (progressive frame-3 mount) */}
+      {mountStage >= 2 ? (
       <div className="rounded-2xl bg-[#162032]/88 p-4 sm:p-5 ring-1 ring-white/[0.08] shadow-[0_12px_32px_-16px_rgba(2,8,23,0.68)] backdrop-blur-md">
         <div className="mb-3.5 space-y-2.5">
           <div className="flex flex-wrap items-start justify-between gap-2.5">
@@ -4308,8 +4353,8 @@ export function ConfigView({
           <ImageStylePicker
             storyImageConfig={storyImageConfig}
             onUpdateStoryImageConfig={onUpdateStoryImageConfig}
-            portraits={collectAllAvailablePortraits(appState)}
-            defaultExpanded
+            portraits={allAvailablePortraits}
+            defaultExpanded={false}
             onInsertVariable={(token) =>
               setSeedreamPrompt((prev) =>
                 prev.trim() ? `${prev.trimEnd()} ${token}` : token,
@@ -4439,6 +4484,11 @@ export function ConfigView({
           {seedreamLogs.join('\n')}
         </div>
       </div>
+      ) : (
+        <div className="rounded-2xl bg-[#162032]/70 p-4 text-xs text-slate-400 ring-1 ring-white/[0.06]">
+          Đang tải khu vực Cấu hình tạo ảnh &amp; Phong cách...
+        </div>
+      )}
 
       {showComfyWorkflowModal && (
         <ComfyWorkflowManagerModal
@@ -4454,4 +4504,4 @@ export function ConfigView({
       )}
     </section>
   );
-}
+});

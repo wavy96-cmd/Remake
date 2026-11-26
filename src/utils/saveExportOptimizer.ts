@@ -61,6 +61,42 @@ export function measureUtf8Bytes(text: string): number {
   return text.length;
 }
 
+/**
+ * Reconciles optimizer stats with actual Blob download byte count
+ * so both Save and Full Backup exports report identical, accurate metrics.
+ */
+export function finalizeExportDownloadStats(
+  baseStats: SaveExportStats,
+  downloadedBytes: number,
+): SaveExportStats {
+  const finalBytes = downloadedBytes || baseStats.finalBytes;
+  const savedBytes = Math.max(0, baseStats.rawBytes - finalBytes);
+  const savedPercent =
+    baseStats.rawBytes > 0
+      ? Math.min(99, Math.round((savedBytes / baseStats.rawBytes) * 100))
+      : 0;
+  return {
+    ...baseStats,
+    finalBytes,
+    savedBytes,
+    savedPercent,
+  };
+}
+
+export function formatExportBannerMessage(stats: SaveExportStats): string {
+  const scopeLabel = stats.scope === 'backup' ? 'Full Backup' : 'Save';
+  if (stats.mode === 'optimized') {
+    const imgNote =
+      stats.compressedImages > 0 ? `, nén ${stats.compressedImages} ảnh` : '';
+    return stats.savedPercent > 0
+      ? `Đã xuất ${scopeLabel} tối ưu (${formatSaveFileSize(stats.rawBytes)} → ${formatSaveFileSize(stats.finalBytes)}, giảm ${stats.savedPercent}%${imgNote}).`
+      : `Đã xuất ${scopeLabel} tối ưu (${formatSaveFileSize(stats.finalBytes)}).`;
+  }
+  return stats.scope === 'backup'
+    ? `Đã tải file Backup đầy đủ (${formatSaveFileSize(stats.finalBytes)}) an toàn về máy!`
+    : `Đã tải file Save đầy đủ (${formatSaveFileSize(stats.finalBytes)}) kèm trí nhớ dài hạn.`;
+}
+
 function isCompressibleDataImageUrl(value: unknown): value is string {
   if (typeof value !== 'string') return false;
   if (!value.startsWith(DATA_IMAGE_PREFIX)) return false;
@@ -452,6 +488,73 @@ async function optimizeShowbizPhoneForLiteExport(
     out.wallpaper = wp;
   }
 
+  // Keep 100% of Main's music releases, fan comments, and small cover avatars (never stripped!)
+  if (Array.isArray(phone.musicReleases)) {
+    const nextReleases: unknown[] = [];
+    for (const rel of phone.musicReleases) {
+      if (!rel || typeof rel !== 'object') {
+        nextReleases.push(rel);
+        continue;
+      }
+      const rec = { ...(rel as Record<string, unknown>) };
+      if (typeof rec.coverAvatarData === 'string' && rec.coverAvatarData) {
+        const compressed = await compressImageField(
+          rec.coverAvatarData,
+          200,
+          0.72,
+          ctx,
+        );
+        if (compressed) rec.coverAvatarData = compressed;
+      }
+      nextReleases.push(rec);
+    }
+    out.musicReleases = nextReleases;
+  }
+
+  if (Array.isArray(phone.trendingVideos)) {
+    const nextTrending: unknown[] = [];
+    for (const item of phone.trendingVideos) {
+      if (!item || typeof item !== 'object') {
+        nextTrending.push(item);
+        continue;
+      }
+      const rec = { ...(item as Record<string, unknown>) };
+      if (typeof rec.thumbnailData === 'string' && rec.thumbnailData) {
+        const compressed = await compressImageField(
+          rec.thumbnailData,
+          360,
+          0.66,
+          ctx,
+        );
+        if (compressed) rec.thumbnailData = compressed;
+      }
+      nextTrending.push(rec);
+    }
+    out.trendingVideos = nextTrending;
+  }
+
+  if (Array.isArray(phone.newsArticles)) {
+    const nextNews: unknown[] = [];
+    for (const art of phone.newsArticles) {
+      if (!art || typeof art !== 'object') {
+        nextNews.push(art);
+        continue;
+      }
+      const rec = { ...(art as Record<string, unknown>) };
+      if (typeof rec.thumbnailData === 'string' && rec.thumbnailData) {
+        const compressed = await compressImageField(
+          rec.thumbnailData,
+          420,
+          0.66,
+          ctx,
+        );
+        if (compressed) rec.thumbnailData = compressed;
+      }
+      nextNews.push(rec);
+    }
+    out.newsArticles = nextNews;
+  }
+
   return out;
 }
 
@@ -791,6 +894,18 @@ export function estimateCurrentSaveExportSizes(input: {
     }
     for (const post of phone.posts || []) {
       countImg(post.imageData, false);
+    }
+    for (const rel of phone.musicReleases || []) {
+      otherTextBytes += 380 + (rel.comments?.length || 0) * 160;
+      countImg(rel.coverAvatarData, false);
+    }
+    for (const tr of phone.trendingVideos || []) {
+      otherTextBytes += 340;
+      countImg(tr.thumbnailData, false);
+    }
+    for (const art of phone.newsArticles || []) {
+      otherTextBytes += 720;
+      countImg(art.thumbnailData, false);
     }
     countImg(phone.wallpaper?.customImageData, false);
   }

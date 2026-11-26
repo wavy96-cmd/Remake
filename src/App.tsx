@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   BookOpen,
@@ -148,6 +148,7 @@ import {
   DEFAULT_PREFILL,
   DEFAULT_SAFETY,
   DEFAULT_STORY_IMAGE_CONFIG,
+  deepCloneSafe,
   detectStorageHealth,
   downloadImageSource,
   getActiveCompanionFromState,
@@ -223,7 +224,8 @@ import {
   prepareChatImageFile,
 } from './utils/chatImageUpload';
 import {
-  formatSaveFileSize,
+  finalizeExportDownloadStats,
+  formatExportBannerMessage,
   optimizeSavePayloadForExport,
   type SaveExportMode,
   type SaveExportStats,
@@ -318,6 +320,38 @@ export default function App() {
   );
   const stateRef = useRef<ArkState>(state);
   stateRef.current = state;
+
+  // Stable memoized derivations so AI streaming frames never re-allocate arrays or re-run regexes
+  const activeBoundCompanion = useMemo(
+    () => getStoryBoundCompanionFromState(state),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      state.companions,
+      state.activeCompanionId,
+      state.activeStoryCompanionId,
+      state.activeSlotId,
+      state.slots,
+    ],
+  );
+  const activeBoundNpcs = useMemo<CompanionProfile['npcs']>(
+    () => activeBoundCompanion?.npcs || [],
+    [activeBoundCompanion],
+  );
+  const lyricModeEnabled = useMemo(
+    () =>
+      state.tawaPreset.modules.some(
+        (m) =>
+          Boolean(m?.enabled) &&
+          (m.id === LYRIC_PERFORMANCE_MODULE_ID ||
+            /<lyric_4bar_performance>/i.test(m.content || '')),
+      ),
+    [state.tawaPreset.modules],
+  );
+  const hasProxyConfigured = Boolean((state.config.proxyUrl || '').trim());
+  const hasSeedreamConfigured = useMemo(
+    () => hasImageGeneratorConfigured(state.config),
+    [state.config],
+  );
 
   const [autoSaveStatus, setAutoSaveStatus] = useState<AutoSaveStatus>(() => ({
     lastSavedAt: initialLoadRef.current!.savedAt,
@@ -455,41 +489,64 @@ export default function App() {
   const chatImageInputRef = useRef<HTMLInputElement>(null);
   const lobbyBgInputRef = useRef<HTMLInputElement>(null);
 
+  const persistIdleRef = useRef<number | null>(null);
+
+  const cancelScheduledPersist = useCallback(() => {
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
+    if (persistIdleRef.current !== null) {
+      const cancelIdle = (
+        window as Window & { cancelIdleCallback?: (id: number) => void }
+      ).cancelIdleCallback;
+      if (typeof cancelIdle === 'function') {
+        cancelIdle(persistIdleRef.current);
+      } else {
+        window.clearTimeout(persistIdleRef.current);
+      }
+      persistIdleRef.current = null;
+    }
+  }, []);
+
+  const extractPersistWatchFields = useCallback((target: ArkState): unknown[] => {
+    return [
+      target.player,
+      target.world,
+      target.config,
+      target.tawaPreset,
+      target.context,
+      target.turns,
+      target.currentPage,
+      target.slots,
+      target.checkpoint,
+      target.streamEnabled,
+      target.hideBottomNav,
+      target.lobbyBgDataUrl,
+      target.storyImage,
+      target.memory,
+      target.portraitBank,
+      target.showbizPhone,
+      target.companions,
+      target.companionStories,
+      target.companionMemories,
+      target.companionPortraits,
+      target.companionContexts,
+      target.companionPhones,
+      target.animeJourneyHistory,
+      target.activeCompanionId,
+      target.activeStoryCompanionId,
+      target.activeSlotId,
+    ];
+  }, []);
+
   const flushPersistNow = useCallback(
     (overrideState?: ArkState, reason = 'auto') => {
-      if (persistTimerRef.current !== null) {
-        window.clearTimeout(persistTimerRef.current);
-        persistTimerRef.current = null;
-      }
+      cancelScheduledPersist();
       const target = overrideState || stateRef.current;
       const lsResult = persistState(target, { reason, skipIdb: true });
       persistDirtyRef.current = false;
-      lastPersistedFieldsRef.current = [
-        resolvePersistableActiveView(target),
-        target.player,
-        target.world,
-        target.config,
-        target.tawaPreset,
-        target.context,
-        target.turns,
-        target.currentPage,
-        target.slots,
-        target.checkpoint,
-        target.streamEnabled,
-        target.hideBottomNav,
-        target.lobbyBgDataUrl,
-        target.storyImage,
-        target.memory,
-        target.portraitBank,
-        target.companions,
-        target.companionStories,
-        target.companionMemories,
-        target.companionPortraits,
-        target.companionContexts,
-        target.animeJourneyHistory,
-        target.activeCompanionId,
-        target.activeStoryCompanionId,
-      ];
+      lastPersistedFieldsRef.current = extractPersistWatchFields(target);
 
       if (lsResult.quotaFallback && !lastQuotaWarnRef.current) {
         lastQuotaWarnRef.current = true;
@@ -561,38 +618,44 @@ export default function App() {
         },
       );
     },
-    [],
+    [cancelScheduledPersist, extractPersistWatchFields],
   );
 
-  // Mobile-friendly debounced persistence: skip serialization on transient UI-only switches
-  // (showRawTags/showPostMeta) and debounce routine writes so page taps stay instant.
+  // Schedule persistence outside active tap/transition frames so mobile taps stay instant
+  const scheduleDeferredPersist = useCallback(
+    (reason = 'auto', delayMs = 550) => {
+      persistDirtyRef.current = true;
+      cancelScheduledPersist();
+      persistTimerRef.current = window.setTimeout(() => {
+        persistTimerRef.current = null;
+        const ric = (
+          window as Window & {
+            requestIdleCallback?: (
+              cb: () => void,
+              opts?: { timeout: number },
+            ) => number;
+          }
+        ).requestIdleCallback;
+        if (typeof ric === 'function') {
+          persistIdleRef.current = ric(
+            () => {
+              persistIdleRef.current = null;
+              flushPersistNow(stateRef.current, reason);
+            },
+            { timeout: 1200 },
+          );
+        } else {
+          flushPersistNow(stateRef.current, reason);
+        }
+      }, delayMs);
+    },
+    [cancelScheduledPersist, flushPersistNow],
+  );
+
+  // Mobile-friendly debounced persistence: skip serialization on pure view switches
+  // (activeView/showRawTags/showPostMeta) and defer routine writes to idle time so taps stay instant.
   useEffect(() => {
-    const nextFields: unknown[] = [
-      resolvePersistableActiveView(state),
-      state.player,
-      state.world,
-      state.config,
-      state.tawaPreset,
-      state.context,
-      state.turns,
-      state.currentPage,
-      state.slots,
-      state.checkpoint,
-      state.streamEnabled,
-      state.hideBottomNav,
-      state.lobbyBgDataUrl,
-      state.storyImage,
-      state.memory,
-      state.portraitBank,
-      state.companions,
-      state.companionStories,
-      state.companionMemories,
-      state.companionPortraits,
-      state.companionContexts,
-      state.animeJourneyHistory,
-      state.activeCompanionId,
-      state.activeStoryCompanionId,
-    ];
+    const nextFields = extractPersistWatchFields(state);
     const prevFields = lastPersistedFieldsRef.current;
     if (
       prevFields &&
@@ -605,15 +668,8 @@ export default function App() {
     if (prevFields !== null) {
       userMutatedBeforeRestoreRef.current = true;
     }
-    persistDirtyRef.current = true;
-    if (persistTimerRef.current !== null) {
-      window.clearTimeout(persistTimerRef.current);
-    }
-    persistTimerRef.current = window.setTimeout(() => {
-      persistTimerRef.current = null;
-      flushPersistNow(stateRef.current, 'auto');
-    }, 220);
-  }, [state, flushPersistNow]);
+    scheduleDeferredPersist('auto', 550);
+  }, [state, extractPersistWatchFields, scheduleDeferredPersist]);
 
   // Force-flush latest state immediately to IndexedDB + localStorage when mobile browser
   // hides tab, returns to home screen, blurs iframe, freezes, or reloads/unloads.
@@ -972,7 +1028,7 @@ export default function App() {
         );
         if (newestSlot) {
           const loadedTurns = ensureUniqueTurnIds(
-            JSON.parse(JSON.stringify(newestSlot.turns || [])) as Turn[],
+            deepCloneSafe(newestSlot.turns || []),
           );
           const nextPlayer: PlayerInfo = newestSlot.player
             ? { ...newestSlot.player }
@@ -1132,16 +1188,25 @@ export default function App() {
     }
   }, [state.activeView]);
 
-  const goView = useCallback((viewName: ViewName) => {
-    setQuickMenuOpen(false);
-    if (stateRef.current.activeView !== viewName) {
+  const goView = useCallback(
+    (viewName: ViewName) => {
+      setQuickMenuOpen(false);
+      if (stateRef.current.activeView === viewName) return;
       stateRef.current = { ...stateRef.current, activeView: viewName };
-      persistDirtyRef.current = true;
-    }
-    setState((prev) =>
-      prev.activeView === viewName ? prev : { ...prev, activeView: viewName },
-    );
-  }, []);
+      // If an auto-save was queued, push it slightly past the view-switch paint so mobile taps stay instant
+      if (persistDirtyRef.current) {
+        scheduleDeferredPersist('auto', 700);
+      }
+      startTransition(() => {
+        setState((prev) =>
+          prev.activeView === viewName
+            ? prev
+            : { ...prev, activeView: viewName },
+        );
+      });
+    },
+    [scheduleDeferredPersist],
+  );
 
   // Sync active companion story whenever turns change while inside a companion story
   const updateTurnsWithCompanionSync = useCallback(
@@ -6423,22 +6488,20 @@ export default function App() {
         ...prev,
         checkpoint: {
           savedAt: new Date().toISOString(),
-          turns: JSON.parse(JSON.stringify(prev.turns)),
+          turns: deepCloneSafe(prev.turns),
           player: { ...prev.player },
           world: { ...prev.world },
-          memory: JSON.parse(
-            JSON.stringify(prev.memory || createDefaultMemoryConfig()),
+          memory: deepCloneSafe(prev.memory || createDefaultMemoryConfig()),
+          portraitBank: deepCloneSafe(
+            prev.portraitBank || createDefaultPortraitBank(),
           ),
-          portraitBank: JSON.parse(
-            JSON.stringify(prev.portraitBank || createDefaultPortraitBank()),
-          ),
-          showbizPhone: JSON.parse(
-            JSON.stringify(prev.showbizPhone || createDefaultShowbizPhoneState()),
+          showbizPhone: deepCloneSafe(
+            prev.showbizPhone || createDefaultShowbizPhoneState(),
           ),
           context: { ...prev.context },
           activeCompanionId: prev.activeCompanionId,
           activeStoryCompanionId: prev.activeStoryCompanionId ?? null,
-          tawaPreset: JSON.parse(JSON.stringify(prev.tawaPreset)),
+          tawaPreset: deepCloneSafe(prev.tawaPreset),
         },
         turns: [],
         memory: createDefaultMemoryConfig({
@@ -6680,18 +6743,16 @@ export default function App() {
 
       const checkpoint = {
         savedAt: new Date().toISOString(),
-        turns: JSON.parse(JSON.stringify(prev.turns)),
+        turns: deepCloneSafe(prev.turns),
         player: { ...prev.player },
         world: { ...prev.world },
-        memory: JSON.parse(
-          JSON.stringify(prev.memory || createDefaultMemoryConfig()),
-        ),
-        portraitBank: JSON.parse(
-          JSON.stringify(prev.portraitBank || createDefaultPortraitBank()),
+        memory: deepCloneSafe(prev.memory || createDefaultMemoryConfig()),
+        portraitBank: deepCloneSafe(
+          prev.portraitBank || createDefaultPortraitBank(),
         ),
         context: { ...prev.context },
         activeCompanionId: prev.activeCompanionId,
-        tawaPreset: JSON.parse(JSON.stringify(prev.tawaPreset)),
+        tawaPreset: deepCloneSafe(prev.tawaPreset),
       };
 
       const wantAiOpening = payload.launchMode === 'ai_opening';
@@ -7282,15 +7343,15 @@ export default function App() {
             { hour12: false },
           )}`,
           savedAt: new Date().toISOString(),
-          turns: JSON.parse(JSON.stringify(extracted)),
+          turns: deepCloneSafe(extracted),
           player: { ...nextPlayer },
           world: { ...nextWorld },
-          memory: JSON.parse(JSON.stringify(nextMemory)),
-          portraitBank: JSON.parse(JSON.stringify(nextPortraitBank)),
-          showbizPhone: JSON.parse(JSON.stringify(nextShowbizPhone)),
+          memory: deepCloneSafe(nextMemory),
+          portraitBank: deepCloneSafe(nextPortraitBank),
+          showbizPhone: deepCloneSafe(nextShowbizPhone),
           activeStoryCompanionId: null,
           context: { ...nextContext },
-          tawaPreset: JSON.parse(JSON.stringify(nextPreset)),
+          tawaPreset: deepCloneSafe(nextPreset),
         };
 
         const nextStoryImage: StoryImageConfig =
@@ -7415,18 +7476,16 @@ export default function App() {
           ...prev,
           checkpoint: {
             savedAt: new Date().toISOString(),
-            turns: JSON.parse(JSON.stringify(prev.turns)),
+            turns: deepCloneSafe(prev.turns),
             player: { ...prev.player },
             world: { ...prev.world },
-            memory: JSON.parse(
-              JSON.stringify(prev.memory || createDefaultMemoryConfig()),
-            ),
-            portraitBank: JSON.parse(
-              JSON.stringify(prev.portraitBank || createDefaultPortraitBank()),
+            memory: deepCloneSafe(prev.memory || createDefaultMemoryConfig()),
+            portraitBank: deepCloneSafe(
+              prev.portraitBank || createDefaultPortraitBank(),
             ),
             context: { ...prev.context },
             activeCompanionId: prev.activeCompanionId,
-            tawaPreset: JSON.parse(JSON.stringify(prev.tawaPreset)),
+            tawaPreset: deepCloneSafe(prev.tawaPreset),
           },
           player: nextPlayer,
           world: nextWorld,
@@ -7514,22 +7573,24 @@ export default function App() {
       buildCultivationNonNpcKeys(compactedMemory.cultivation),
     ).bank;
     const slotPhone = normalizeShowbizPhoneState(cur.showbizPhone);
+    const prunedSlotTurns = pruneOldTurnAttachedImages(cur.turns, {
+      keepLatestPages: ATTACHED_IMAGE_RETENTION_PAGES,
+      releaseMedia: false,
+    }).turns;
     const slot = {
       id: `slot_${Date.now()}`,
-      name: `${cur.player.name || 'Slot'} (${cur.turns.length} lượt)`,
+      name: `${cur.player.name || 'Slot'} (${prunedSlotTurns.length} lượt)`,
       savedAt: new Date().toISOString(),
-      turns: JSON.parse(JSON.stringify(cur.turns)),
+      turns: deepCloneSafe(prunedSlotTurns),
       player: { ...cur.player },
       world: { ...cur.world },
-      memory: JSON.parse(JSON.stringify(compactedMemory)),
-      portraitBank: JSON.parse(JSON.stringify(cleanedSlotPortraits)),
-      showbizPhone: JSON.parse(JSON.stringify(slotPhone)),
+      memory: deepCloneSafe(compactedMemory),
+      portraitBank: deepCloneSafe(cleanedSlotPortraits),
+      showbizPhone: deepCloneSafe(slotPhone),
       activeStoryCompanionId: cur.activeStoryCompanionId ?? null,
-      companionSnapshot: storyComp
-        ? (JSON.parse(JSON.stringify(storyComp)) as CompanionProfile)
-        : null,
+      companionSnapshot: storyComp ? deepCloneSafe(storyComp) : null,
       context: { ...cur.context },
-      tawaPreset: JSON.parse(JSON.stringify(cur.tawaPreset)),
+      tawaPreset: deepCloneSafe(cur.tawaPreset),
     };
     const nextState: ArkState = {
       ...cur,
@@ -7620,39 +7681,7 @@ export default function App() {
           optimized.payload,
           { compact: true },
         );
-        stats = {
-          ...optimized.stats,
-          finalBytes: downloadedBytes || optimized.stats.finalBytes,
-          savedBytes: Math.max(
-            0,
-            optimized.stats.rawBytes -
-              (downloadedBytes || optimized.stats.finalBytes),
-          ),
-          savedPercent:
-            optimized.stats.rawBytes > 0
-              ? Math.min(
-                  99,
-                  Math.round(
-                    (Math.max(
-                      0,
-                      optimized.stats.rawBytes -
-                        (downloadedBytes || optimized.stats.finalBytes),
-                    ) /
-                      optimized.stats.rawBytes) *
-                      100,
-                  ),
-                )
-              : 0,
-        };
-        const imgNote =
-          stats.compressedImages > 0
-            ? `, nén ${stats.compressedImages} ảnh`
-            : '';
-        showBanner(
-          stats.savedPercent > 0
-            ? `Đã xuất Save tối ưu (${formatSaveFileSize(stats.rawBytes)} → ${formatSaveFileSize(stats.finalBytes)}, giảm ${stats.savedPercent}%${imgNote}).`
-            : `Đã xuất Save tối ưu (${formatSaveFileSize(stats.finalBytes)}).`,
-        );
+        stats = finalizeExportDownloadStats(optimized.stats, downloadedBytes);
       } else {
         const fileName = `ARK_save_${safeName}.json`;
         const finalBytes = triggerDownloadJson(fileName, payload);
@@ -7667,10 +7696,8 @@ export default function App() {
           compressedImages: 0,
           trimmedDraftFields: 0,
         };
-        showBanner(
-          `Đã tải file Save đầy đủ (${formatSaveFileSize(finalBytes)}) kèm trí nhớ dài hạn.`,
-        );
       }
+      showBanner(formatExportBannerMessage(stats));
 
       if (typeof slotIdx !== 'number') {
         const nextMeta = markBackupDownloaded(cur.turns.length);
@@ -7777,39 +7804,7 @@ export default function App() {
             optimized.payload,
             { compact: true },
           );
-          stats = {
-            ...optimized.stats,
-            finalBytes: downloadedBytes || optimized.stats.finalBytes,
-            savedBytes: Math.max(
-              0,
-              optimized.stats.rawBytes -
-                (downloadedBytes || optimized.stats.finalBytes),
-            ),
-            savedPercent:
-              optimized.stats.rawBytes > 0
-                ? Math.min(
-                    99,
-                    Math.round(
-                      (Math.max(
-                        0,
-                        optimized.stats.rawBytes -
-                          (downloadedBytes || optimized.stats.finalBytes),
-                      ) /
-                        optimized.stats.rawBytes) *
-                        100,
-                    ),
-                  )
-                : 0,
-          };
-          const imgNote =
-            stats.compressedImages > 0
-              ? `, nén ${stats.compressedImages} ảnh`
-              : '';
-          showBanner(
-            stats.savedPercent > 0
-              ? `Đã xuất Full Backup tối ưu (${formatSaveFileSize(stats.rawBytes)} → ${formatSaveFileSize(stats.finalBytes)}, giảm ${stats.savedPercent}%${imgNote}).`
-              : `Đã xuất Full Backup tối ưu (${formatSaveFileSize(stats.finalBytes)}).`,
-          );
+          stats = finalizeExportDownloadStats(optimized.stats, downloadedBytes);
         } else {
           const fileName = `ARK_backup_${safeWorld || 'session'}_${stamp}.json`;
           const finalBytes = triggerDownloadJson(fileName, backupPayload);
@@ -7824,10 +7819,8 @@ export default function App() {
             compressedImages: 0,
             trimmedDraftFields: 0,
           };
-          showBanner(
-            `Đã tải file Backup đầy đủ (${formatSaveFileSize(finalBytes)}) an toàn về máy!`,
-          );
         }
+        showBanner(formatExportBannerMessage(stats));
 
         flushPersistNow(cur, 'manual_backup');
         const nextMeta = markBackupDownloaded(cur.turns.length);
@@ -7854,7 +7847,7 @@ export default function App() {
     activeStoryCompanionIdRef.current = restoredBoundId;
     turnPreClockRef.current.clear();
     const restoredTurns = ensureUniqueTurnIds(
-      JSON.parse(JSON.stringify(cp.turns || [])) as Turn[],
+      deepCloneSafe(cp.turns || []),
     );
     setState((prev) => ({
       ...prev,
@@ -7922,9 +7915,9 @@ export default function App() {
             )
           : prev.slots,
       }));
-      flushPersistNow(nextSnapshot, 'showbiz_phone_update');
+      scheduleDeferredPersist('showbiz_phone_update', 420);
     },
-    [flushPersistNow],
+    [scheduleDeferredPersist],
   );
 
   const handleUpdateShowbizPhoneAiConfig = useCallback(
@@ -7963,9 +7956,9 @@ export default function App() {
           },
         };
       });
-      flushPersistNow(nextSnapshot, 'showbiz_phone_ai_config');
+      scheduleDeferredPersist('showbiz_phone_ai_config', 360);
     },
-    [flushPersistNow],
+    [scheduleDeferredPersist],
   );
 
   const handleRequestResetClean = useCallback(() => {
@@ -8353,20 +8346,16 @@ export default function App() {
         prev.turns.length > 0
           ? {
               savedAt: new Date().toISOString(),
-              turns: JSON.parse(JSON.stringify(prev.turns)),
+              turns: deepCloneSafe(prev.turns),
               player: { ...prev.player },
               world: { ...prev.world },
-              memory: JSON.parse(
-                JSON.stringify(prev.memory || createDefaultMemoryConfig()),
-              ),
-              portraitBank: JSON.parse(
-                JSON.stringify(
-                  prev.portraitBank || createDefaultPortraitBank(),
-                ),
+              memory: deepCloneSafe(prev.memory || createDefaultMemoryConfig()),
+              portraitBank: deepCloneSafe(
+                prev.portraitBank || createDefaultPortraitBank(),
               ),
               context: { ...prev.context },
               activeCompanionId: prev.activeCompanionId,
-              tawaPreset: JSON.parse(JSON.stringify(prev.tawaPreset)),
+              tawaPreset: deepCloneSafe(prev.tawaPreset),
             }
           : prev.checkpoint;
 
@@ -8402,9 +8391,7 @@ export default function App() {
         ];
       }
 
-      const clonedTurns = ensureUniqueTurnIds(
-        JSON.parse(JSON.stringify(storyTurns)) as Turn[],
-      );
+      const clonedTurns = ensureUniqueTurnIds(deepCloneSafe(storyTurns));
       const baseCompMemory = existingMemories[compKey]
         ? normalizeMemoryConfig(existingMemories[compKey])
         : createDefaultMemoryConfig({
@@ -8892,72 +8879,63 @@ export default function App() {
               />
             )}
 
-            {state.activeView === 'chat' && (() => {
-              const activeComp = getStoryBoundCompanionFromState(state);
-              return (
-                <ChatView
-                  appState={state}
-                  turns={state.turns}
-                  currentPage={state.currentPage}
-                  streamEnabled={state.streamEnabled}
-                  showRawTags={state.showRawTags}
-                  showPostMeta={state.showPostMeta}
-                  hideBottomNav={state.hideBottomNav}
-                  lyricModeEnabled={state.tawaPreset.modules.some(
-                    (m) =>
-                      Boolean(m?.enabled) &&
-                      (m.id === LYRIC_PERFORMANCE_MODULE_ID ||
-                        /<lyric_4bar_performance>/i.test(m.content || '')),
-                  )}
-                  isGenerating={isGenerating}
-                  genStatus={genStatus}
-                  streamingTurnIndex={streamingState?.turnIndex ?? null}
-                  streamingTurnId={streamingState?.turnId ?? null}
-                  streamingText={streamingState?.text ?? ''}
-                  pendingImages={pendingImages}
-                  isPreparingChatImages={isPreparingChatImages}
-                  chatImageMaxInputMb={clampChatImageMaxInputMb(
-                    state.config.chatImageMaxInputMb,
-                  )}
-                  chatImageMaxDimension={clampChatImageMaxDimension(
-                    state.config.chatImageMaxDimension,
-                  )}
-                  chatImageQuality={clampChatImageQuality(
-                    state.config.chatImageQuality,
-                  )}
-                  chatImageAutoClearAfterReply={
-                    state.config.chatImageAutoClearAfterReply !== false
-                  }
-                  imageCaption={imageCaption}
-                  storyImageConfig={state.storyImage}
-                  memoryConfig={state.memory}
-                  portraitBank={state.portraitBank}
-                  generatingPortraitIds={generatingPortraitIds}
-                  portraitProgress={portraitProgress}
-                  portraitErrors={portraitErrors}
-                  enrichingAppearanceIds={enrichingAppearanceIds}
-                  analyzingIdentityIds={analyzingIdentityIds}
-                  verifyingReferenceIds={verifyingReferenceIds}
-                  verifyingStoryBeatKey={verifyingStoryBeatKey}
-                  isEnrichingAppearances={isEnrichingAppearances}
-                  bgPortraitStatus={bgPortraitStatus}
-                  historyTurns={state.context.historyTurns || 12}
-                  hasProxyConfigured={Boolean(
-                    (state.config.proxyUrl || '').trim(),
-                  )}
-                  isSyncingMemory={isSyncingMemory}
-                  isSyncingStates={isSyncingStates}
-                  isSummarizing={isSummarizing}
-                  npcs={activeComp?.npcs || []}
-                  activeCompanionName={activeComp?.name || 'Đồng nhân'}
-                  mcName={activeComp?.mc?.name || state.player.name || ''}
-                  mcPronoun={activeComp?.mc?.pronoun || state.player.pronoun || 'tôi'}
-                  mcAbsentAtStart={Boolean(state.player.absentAtStart)}
-                  hasSeedreamConfigured={hasImageGeneratorConfigured(
-                    state.config,
-                  )}
-                  isGeneratingImage={isGeneratingImage}
-                  generatingImageTurnIdx={generatingImageTurnIdx}
+            {state.activeView === 'chat' && (
+              <ChatView
+                appState={state}
+                turns={state.turns}
+                currentPage={state.currentPage}
+                streamEnabled={state.streamEnabled}
+                showRawTags={state.showRawTags}
+                showPostMeta={state.showPostMeta}
+                hideBottomNav={state.hideBottomNav}
+                lyricModeEnabled={lyricModeEnabled}
+                isGenerating={isGenerating}
+                genStatus={genStatus}
+                streamingTurnIndex={streamingState?.turnIndex ?? null}
+                streamingTurnId={streamingState?.turnId ?? null}
+                streamingText={streamingState?.text ?? ''}
+                pendingImages={pendingImages}
+                isPreparingChatImages={isPreparingChatImages}
+                chatImageMaxInputMb={clampChatImageMaxInputMb(
+                  state.config.chatImageMaxInputMb,
+                )}
+                chatImageMaxDimension={clampChatImageMaxDimension(
+                  state.config.chatImageMaxDimension,
+                )}
+                chatImageQuality={clampChatImageQuality(
+                  state.config.chatImageQuality,
+                )}
+                chatImageAutoClearAfterReply={
+                  state.config.chatImageAutoClearAfterReply !== false
+                }
+                imageCaption={imageCaption}
+                storyImageConfig={state.storyImage}
+                memoryConfig={state.memory}
+                portraitBank={state.portraitBank}
+                generatingPortraitIds={generatingPortraitIds}
+                portraitProgress={portraitProgress}
+                portraitErrors={portraitErrors}
+                enrichingAppearanceIds={enrichingAppearanceIds}
+                analyzingIdentityIds={analyzingIdentityIds}
+                verifyingReferenceIds={verifyingReferenceIds}
+                verifyingStoryBeatKey={verifyingStoryBeatKey}
+                isEnrichingAppearances={isEnrichingAppearances}
+                bgPortraitStatus={bgPortraitStatus}
+                historyTurns={state.context.historyTurns || 12}
+                hasProxyConfigured={hasProxyConfigured}
+                isSyncingMemory={isSyncingMemory}
+                isSyncingStates={isSyncingStates}
+                isSummarizing={isSummarizing}
+                npcs={activeBoundNpcs}
+                activeCompanionName={activeBoundCompanion?.name || 'Đồng nhân'}
+                mcName={activeBoundCompanion?.mc?.name || state.player.name || ''}
+                mcPronoun={
+                  activeBoundCompanion?.mc?.pronoun || state.player.pronoun || 'tôi'
+                }
+                mcAbsentAtStart={Boolean(state.player.absentAtStart)}
+                hasSeedreamConfigured={hasSeedreamConfigured}
+                isGeneratingImage={isGeneratingImage}
+                generatingImageTurnIdx={generatingImageTurnIdx}
                   generatingImageTurnId={generatingImageTurnId}
                   generatingImageProgress={generatingImageProgress}
                   isGeneratingSuggestions={isGeneratingSuggestions}
@@ -9187,8 +9165,7 @@ export default function App() {
                   onUpdateShowbizPhone={handleUpdateShowbizPhone}
                   onUpdateShowbizPhoneAiConfig={handleUpdateShowbizPhoneAiConfig}
                 />
-              );
-            })()}
+            )}
 
             {state.activeView === 'config' && (
               <ConfigView
@@ -9794,7 +9771,7 @@ export default function App() {
                   activeStoryCompanionIdRef.current = restoredBoundId;
                   turnPreClockRef.current.clear();
                   const loadedTurns = ensureUniqueTurnIds(
-                    JSON.parse(JSON.stringify(s.turns || [])) as Turn[],
+                    deepCloneSafe(s.turns || []),
                   );
                   const slotHasCustomContext = Boolean(
                     s.context &&
@@ -9886,7 +9863,7 @@ export default function App() {
                     const s = prev.slots[idx];
                     if (!s) return prev;
                     const cloned = {
-                      ...JSON.parse(JSON.stringify(s)),
+                      ...deepCloneSafe(s),
                       id: `slot_${Date.now()}`,
                       name: `${s.name || 'Slot'} (Bản sao)`,
                       savedAt: new Date().toISOString(),

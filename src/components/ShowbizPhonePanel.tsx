@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -29,7 +29,9 @@ import {
   Lock,
   MessageCircle,
   MessageSquare,
+  Newspaper,
   Pencil,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -54,6 +56,8 @@ import { useResolvedMediaUrl } from '../hooks/useResolvedMediaUrl';
 import { useViewportLazyLoad } from '../hooks/useViewportLazyLoad';
 import { ShowbizBankBusinessApp } from './ShowbizBankBusinessApp';
 import { ShowbizChartsMarketApp } from './ShowbizChartsMarketApp';
+import { ShowbizNewsApp } from './ShowbizNewsApp';
+import { ShowbizVideoMusicApp } from './ShowbizVideoMusicApp';
 import { VirtualList } from './VirtualList';
 import type {
   ApiProtocol,
@@ -130,6 +134,8 @@ type PhoneTab =
   | 'dm'
   | 'groups'
   | 'social'
+  | 'video_music'
+  | 'news'
   | 'charts_market'
   | 'bank_biz';
 type DmFilterTab = 'all' | 'known' | 'stranger';
@@ -144,7 +150,11 @@ interface ShowbizPhonePanelProps {
   onUpdateMemory?: (
     updater: (prev: MemoryManagerConfig) => MemoryManagerConfig,
   ) => void;
-  onBridgeToStory: (storyPrompt: string) => void;
+  onBridgeToStory: (
+    storyPrompt: string,
+    options?: { autoSend?: boolean },
+  ) => void;
+  onReturnToStory?: () => void;
   onShowBanner?: (text: string, type?: 'info' | 'err') => void;
 }
 
@@ -429,18 +439,34 @@ function extractImageFileFromDataTransfer(
   return null;
 }
 
-export const ShowbizPhonePanel: React.FC<ShowbizPhonePanelProps> = ({
+export const ShowbizPhonePanel: React.FC<ShowbizPhonePanelProps> = React.memo(({
   state,
   onUpdatePhone,
   onUpdatePhoneAiConfig,
   onUpdateMemory,
   onBridgeToStory,
+  onReturnToStory,
   onShowBanner,
 }) => {
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
   const phone = state.showbizPhone || createDefaultShowbizPhoneState();
   const autoSaveMemoryEnabled = phone.autoSaveNpcMemory !== false;
   const hideDrama = Boolean(phone.hideDrama);
-  const mcProfile = useMemo(() => getShowbizMcProfile(state), [state]);
+  const mcProfile = useMemo(
+    () => getShowbizMcProfile(state),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      state.player,
+      state.companions,
+      state.activeCompanionId,
+      state.activeStoryCompanionId,
+      state.portraitBank?.portraits,
+      phone.customDisplayName,
+      phone.customHandle,
+    ],
+  );
   const dramaPostCount = useMemo(
     () => phone.posts.filter((p) => isShowbizDramaPost(p)).length,
     [phone.posts],
@@ -469,9 +495,19 @@ export const ShowbizPhonePanel: React.FC<ShowbizPhonePanelProps> = ({
   const [incomingLoading, setIncomingLoading] = useState(false);
 
   // Dynamic Wallpaper + Economy (Charts, Stocks/Crypto, Bank & Business) scoped per save
+  const latestTurnForWallpaper = state.turns?.length
+    ? state.turns[state.turns.length - 1]
+    : null;
   const resolvedWallpaper = useMemo(
     () => resolveShowbizWallpaper(state, phone),
-    [state, phone],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      phone.wallpaper,
+      state.world,
+      state.memory?.storyClock,
+      latestTurnForWallpaper,
+      state.turns?.length,
+    ],
   );
   const { resolvedUrl: resolvedCustomWallpaperUrl } = useResolvedMediaUrl(
     resolvedWallpaper.customImageData,
@@ -486,23 +522,32 @@ export const ShowbizPhonePanel: React.FC<ShowbizPhonePanelProps> = ({
   );
   const economy = useMemo(
     () => ensureShowbizEconomyState(state, phone),
-    [state, phone],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      phone.economy,
+      phone.posts,
+      phone.contacts,
+      state.player,
+      state.world,
+      state.turns?.length,
+    ],
   );
   const netWorthSummary = useMemo(
     () => computeShowbizNetWorthSummary(economy),
     [economy],
   );
-  const handleUpdateEconomy = (
-    updater: (prev: ShowbizEconomyState) => ShowbizEconomyState,
-  ) => {
-    onUpdatePhone((prev) => {
-      const currentEco = ensureShowbizEconomyState(state, prev);
-      return {
-        ...prev,
-        economy: updater(currentEco),
-      };
-    });
-  };
+  const handleUpdateEconomy = useCallback(
+    (updater: (prev: ShowbizEconomyState) => ShowbizEconomyState) => {
+      onUpdatePhone((prev) => {
+        const currentEco = ensureShowbizEconomyState(stateRef.current, prev);
+        return {
+          ...prev,
+          economy: updater(currentEco),
+        };
+      });
+    },
+    [onUpdatePhone],
+  );
 
   const handleSelectWallpaperAuto = () => {
     onUpdatePhone((prev) => ({
@@ -3369,6 +3414,9 @@ export const ShowbizPhonePanel: React.FC<ShowbizPhonePanelProps> = ({
         const activeVenturesCount = economy.ventures.filter(
           (v) => v.status === 'active',
         ).length;
+        const musicReleasesCount = (phone.musicReleases || []).length;
+        const trendingVideosCount = (phone.trendingVideos || []).length;
+        const newsArticlesCount = (phone.newsArticles || []).length;
 
         const homeApps: Array<{
           id: Exclude<PhoneTab, 'home'>;
@@ -3377,7 +3425,7 @@ export const ShowbizPhonePanel: React.FC<ShowbizPhonePanelProps> = ({
           icon: React.ComponentType<{ className?: string }>;
           gradient: string;
           badge?: number;
-          badgeTone?: 'rose' | 'emerald' | 'sky';
+          badgeTone?: 'rose' | 'emerald' | 'sky' | 'amber';
         }> = [
           {
             id: 'social',
@@ -3412,6 +3460,37 @@ export const ShowbizPhonePanel: React.FC<ShowbizPhonePanelProps> = ({
                 ? unreadSummary.groupUnread
                 : undefined,
             badgeTone: 'rose',
+          },
+          {
+            id: 'video_music',
+            label: 'Video & Nhạc',
+            sublabel:
+              musicReleasesCount > 0
+                ? `${musicReleasesCount} nhạc · ${trendingVideosCount || 'Top'} trend`
+                : 'Top Trending · Upload',
+            icon: Play,
+            gradient:
+              'linear-gradient(145deg, #ef4444 0%, #dc2626 54%, #991b1b 100%)',
+            badge:
+              musicReleasesCount > 0
+                ? musicReleasesCount
+                : trendingVideosCount > 0
+                  ? trendingVideosCount
+                  : undefined,
+            badgeTone: 'rose',
+          },
+          {
+            id: 'news',
+            label: 'Tin tức Showbiz',
+            sublabel:
+              newsArticlesCount > 0
+                ? `${newsArticlesCount} tin nóng`
+                : 'Drama · Phỏng vấn',
+            icon: Newspaper,
+            gradient:
+              'linear-gradient(145deg, #f97316 0%, #e11d48 54%, #9f1239 100%)',
+            badge: newsArticlesCount > 0 ? newsArticlesCount : undefined,
+            badgeTone: 'amber',
           },
           {
             id: 'charts_market',
@@ -3531,7 +3610,7 @@ export const ShowbizPhonePanel: React.FC<ShowbizPhonePanelProps> = ({
             </div>
 
             {/* iPhone App Icon Grid */}
-            <div className="grid grid-cols-3 gap-x-3 gap-y-4 px-1 pt-1 sm:grid-cols-5 sm:gap-x-4">
+            <div className="grid grid-cols-3 gap-x-3 gap-y-4 px-1 pt-1 sm:grid-cols-4 sm:gap-x-4">
               {homeApps.map((app) => {
                 const Icon = app.icon;
                 return (
@@ -3555,7 +3634,9 @@ export const ShowbizPhonePanel: React.FC<ShowbizPhonePanelProps> = ({
                               ? 'bg-rose-500'
                               : app.badgeTone === 'emerald'
                                 ? 'bg-emerald-500'
-                                : 'bg-sky-500'
+                                : app.badgeTone === 'amber'
+                                  ? 'bg-amber-500'
+                                  : 'bg-sky-500'
                           }`}
                         >
                           {app.badge > 99 ? '99+' : app.badge}
@@ -3582,14 +3663,26 @@ export const ShowbizPhonePanel: React.FC<ShowbizPhonePanelProps> = ({
       {activeTab !== 'home' && (
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/[0.08] bg-[#0c1322] px-2.5 py-2">
-            <button
-              type="button"
-              onClick={() => setActiveTab('home')}
-              className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-xl bg-white/[0.07] px-3 text-xs font-semibold text-sky-100 ring-1 ring-inset ring-white/[0.1] transition-colors hover:bg-white/[0.12] whitespace-nowrap"
-            >
-              <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
-              <span>Màn hình chính</span>
-            </button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setActiveTab('home')}
+                className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl bg-white/[0.07] px-3 text-xs font-semibold text-sky-100 ring-1 ring-inset ring-white/[0.1] transition-colors hover:bg-white/[0.12] whitespace-nowrap"
+              >
+                <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
+                <span>Màn hình chính</span>
+              </button>
+              {onReturnToStory && (
+                <button
+                  type="button"
+                  onClick={onReturnToStory}
+                  title="Quay lại trang truyện chính"
+                  className="inline-flex min-h-[38px] shrink-0 items-center gap-1 rounded-xl bg-sky-500/14 px-2.5 text-[11px] font-semibold text-sky-200 ring-1 ring-inset ring-sky-400/28 transition-colors hover:bg-sky-500/22 whitespace-nowrap sm:hidden"
+                >
+                  <span>Truyện</span>
+                </button>
+              )}
+            </div>
 
             <div className="no-scrollbar flex items-center gap-1 overflow-x-auto">
               {(
@@ -3613,6 +3706,18 @@ export const ShowbizPhonePanel: React.FC<ShowbizPhonePanelProps> = ({
                     unread: unreadSummary.groupUnread,
                   },
                   {
+                    id: 'video_music',
+                    label: 'Video & Nhạc',
+                    icon: Play,
+                    unread: 0,
+                  },
+                  {
+                    id: 'news',
+                    label: 'Tin tức',
+                    icon: Newspaper,
+                    unread: 0,
+                  },
+                  {
                     id: 'charts_market',
                     label: 'BXH',
                     icon: BarChart3,
@@ -3633,7 +3738,7 @@ export const ShowbizPhonePanel: React.FC<ShowbizPhonePanelProps> = ({
                     key={tab.id}
                     type="button"
                     onClick={() => setActiveTab(tab.id)}
-                    className={`inline-flex min-h-[38px] shrink-0 items-center gap-1 rounded-xl px-2.5 text-[11.5px] font-semibold transition-colors whitespace-nowrap ${
+                    className={`inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-xl px-2.5 text-[11.5px] font-semibold transition-colors whitespace-nowrap ${
                       active
                         ? 'bg-sky-500/22 text-sky-100 ring-1 ring-inset ring-sky-400/40'
                         : 'text-slate-400 hover:bg-white/[0.05] hover:text-slate-200'
@@ -5910,7 +6015,29 @@ export const ShowbizPhonePanel: React.FC<ShowbizPhonePanelProps> = ({
         </div>
       )}
 
-      {/* TAB 4: CHARTS & MARKET (BILLBOARD / MELON / STOCKS / CRYPTO) */}
+      {/* TAB 4: VIDEO & TRENDING + UPLOAD MUSIC */}
+      {activeTab === 'video_music' && (
+        <ShowbizVideoMusicApp
+          state={state}
+          phone={phone}
+          onUpdatePhone={onUpdatePhone}
+          onBridgeToStory={onBridgeToStory}
+          onShowBanner={onShowBanner}
+        />
+      )}
+
+      {/* TAB 5: SHOWBIZ NEWS (DRAMA & ARTIST INTERVIEWS) */}
+      {activeTab === 'news' && (
+        <ShowbizNewsApp
+          state={state}
+          phone={phone}
+          onUpdatePhone={onUpdatePhone}
+          onBridgeToStory={onBridgeToStory}
+          onShowBanner={onShowBanner}
+        />
+      )}
+
+      {/* TAB 6: CHARTS & MARKET (BILLBOARD / MELON / STOCKS / CRYPTO) */}
       {activeTab === 'charts_market' && (
         <ShowbizChartsMarketApp
           state={state}
@@ -5922,7 +6049,7 @@ export const ShowbizPhonePanel: React.FC<ShowbizPhonePanelProps> = ({
         />
       )}
 
-      {/* TAB 5: BANK & BUSINESS VENTURES */}
+      {/* TAB 7: BANK & BUSINESS VENTURES */}
       {activeTab === 'bank_biz' && (
         <ShowbizBankBusinessApp
           state={state}
@@ -5985,4 +6112,4 @@ export const ShowbizPhonePanel: React.FC<ShowbizPhonePanelProps> = ({
       )}
     </div>
   );
-};
+});

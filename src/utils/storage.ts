@@ -24,11 +24,18 @@ import type {
   ShowbizBankTransactionType,
   ShowbizBusinessCategory,
   ShowbizBusinessVenture,
+  ShowbizCreatorStats,
   ShowbizEconomyState,
+  ShowbizFanCommentTone,
   ShowbizMarketAsset,
   ShowbizMarketAssetKind,
   ShowbizMusicChartBoard,
   ShowbizMusicChartEntry,
+  ShowbizMusicComment,
+  ShowbizMusicRelease,
+  ShowbizMusicReleaseType,
+  ShowbizNewsArticle,
+  ShowbizNewsCategory,
   ShowbizPhoneApiConfig,
   ShowbizPhoneComment,
   ShowbizPhoneContact,
@@ -37,8 +44,11 @@ import type {
   ShowbizPhonePost,
   ShowbizPhoneState,
   ShowbizPortfolioHolding,
+  ShowbizTrendingCategory,
+  ShowbizTrendingItem,
   ShowbizWallpaperConfig,
   ShowbizWallpaperThemeId,
+  ShowbizYoutubeChannelEntry,
   StoryClockState,
   StoryImageConfig,
   TawaPreset,
@@ -66,6 +76,7 @@ import { normalizeCultivationProfile } from './cultivation';
 import {
   ATTACHED_IMAGE_RETENTION_PAGES,
   pruneOldTurnAttachedImages,
+  pruneTurnsMapAttachedImages,
 } from './mediaMemoryManager';
 import {
   compactLongTermMemory,
@@ -1915,7 +1926,7 @@ export function createBaseBuiltinModules(): PresetModule[] {
       name: '02. Tawa / Omega P&P Engine',
       enabled: true,
       content:
-        'Kể diễn biến chi tiết, mở rộng từng hành động, lời thoại, phản ứng và không khí bối cảnh một cách sống động, đầy đặn (ưu tiên độ dài phong phú theo mục tiêu ngữ cảnh thay vì trả lời ngắn gọn). Giữ mạch kết thúc phân cảnh liền mạch ngay trong nội dung câu chuyện.',
+        'Kể diễn biến chi tiết, mở rộng từng hành động, lời thoại, phản ứng và không khí bối cảnh một cách sống động, đầy đặn (ưu tiên độ dài phong phú theo mục tiêu ngữ cảnh thay vì trả lời ngắn gọn). Giữ mạch kết thúc phân cảnh liền mạch ngay trong nội dung câu chuyện; tuyệt đối không tự liệt kê danh sách gợi ý/lựa chọn đánh số 1-2-3-4 hay khung hỏi "Bạn sẽ làm gì tiếp theo?" ở cuối lượt truyện.',
     },
     { ...WORLD_NARRATOR_PRINCIPLES_MODULE },
     { ...MAIN_SWITCH_AUTONOMOUS_NPC_MODULE },
@@ -3264,6 +3275,22 @@ export function loadPersistedState(): ArkState {
   return loadPersistedStateWithMeta().state;
 }
 
+/**
+ * Fast, memory-friendly deep clone using native `structuredClone` when available,
+ * falling back safely to JSON serialization for edge cases.
+ */
+export function deepCloneSafe<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (typeof structuredClone === 'function') {
+    try {
+      return structuredClone(value);
+    } catch {
+      // Fallback for any non-cloneable property (e.g. functions)
+    }
+  }
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
 function buildPersistPayload(
   state: ArkState,
   savedAt: number,
@@ -3286,13 +3313,13 @@ function buildPersistPayload(
     });
     return res.changed ? { ...slot, turns: res.turns } : slot;
   });
-  const prunedCompanionStories: Record<string, Turn[]> = {};
-  for (const [cid, list] of Object.entries(state.companionStories || {})) {
-    prunedCompanionStories[cid] = pruneOldTurnAttachedImages(list || [], {
+  const prunedCompanionStories = pruneTurnsMapAttachedImages(
+    state.companionStories,
+    {
       keepLatestPages: ATTACHED_IMAGE_RETENTION_PAGES,
       releaseMedia: false,
-    }).turns;
-  }
+    },
+  ).stories;
 
   return {
     autoSavedAt: savedAt,
@@ -5310,6 +5337,479 @@ export function normalizeShowbizPhoneState(raw: unknown): ShowbizPhoneState {
     };
   }
 
+  const VALID_TRENDING_CATS = new Set<string>([
+    'music',
+    'drama',
+    'stage',
+    'variety',
+    'vlog',
+    'interview',
+  ]);
+  const trendingVideos: ShowbizTrendingItem[] | undefined = Array.isArray(
+    rec.trendingVideos,
+  )
+    ? rec.trendingVideos
+        .map((item, idx): ShowbizTrendingItem | null => {
+          if (!item || typeof item !== 'object') return null;
+          const v = item as Record<string, unknown>;
+          const title =
+            typeof v.title === 'string' ? v.title.trim().slice(0, 140) : '';
+          if (!title) return null;
+          const rank =
+            typeof v.rank === 'number' && Number.isFinite(v.rank)
+              ? Math.max(1, Math.min(50, Math.round(v.rank)))
+              : idx + 1;
+          const category: ShowbizTrendingCategory =
+            typeof v.category === 'string' && VALID_TRENDING_CATS.has(v.category)
+              ? (v.category as ShowbizTrendingCategory)
+              : 'music';
+          return {
+            id:
+              typeof v.id === 'string' && v.id.trim()
+                ? v.id.trim()
+                : `sb_tr_${idx}_${now}`,
+            rank,
+            ...(typeof v.prevRank === 'number' && Number.isFinite(v.prevRank)
+              ? { prevRank: Math.max(1, Math.min(50, Math.round(v.prevRank))) }
+              : {}),
+            title,
+            channelName:
+              typeof v.channelName === 'string' && v.channelName.trim()
+                ? v.channelName.trim().slice(0, 64)
+                : 'Showbiz Channel',
+            channelHandle:
+              typeof v.channelHandle === 'string' && v.channelHandle.trim()
+                ? v.channelHandle.trim().slice(0, 40)
+                : '@showbiz',
+            verified: Boolean(v.verified),
+            category,
+            viewsCount:
+              typeof v.viewsCount === 'number' && Number.isFinite(v.viewsCount)
+                ? Math.max(0, Math.round(v.viewsCount))
+                : 0,
+            likesCount:
+              typeof v.likesCount === 'number' && Number.isFinite(v.likesCount)
+                ? Math.max(0, Math.round(v.likesCount))
+                : 0,
+            commentsCount:
+              typeof v.commentsCount === 'number' &&
+              Number.isFinite(v.commentsCount)
+                ? Math.max(0, Math.round(v.commentsCount))
+                : 0,
+            durationLabel:
+              typeof v.durationLabel === 'string' && v.durationLabel.trim()
+                ? v.durationLabel.trim().slice(0, 16)
+                : '3:30',
+            publishedLabel:
+              typeof v.publishedLabel === 'string' && v.publishedLabel.trim()
+                ? v.publishedLabel.trim().slice(0, 48)
+                : 'Vừa lên sóng',
+            summary:
+              typeof v.summary === 'string' ? v.summary.trim().slice(0, 260) : '',
+            storyReason:
+              typeof v.storyReason === 'string'
+                ? v.storyReason.trim().slice(0, 180)
+                : '',
+            ...(v.isMcRelated ? { isMcRelated: true } : {}),
+            ...(typeof v.releaseId === 'string' && v.releaseId.trim()
+              ? { releaseId: v.releaseId.trim() }
+              : {}),
+            ...(typeof v.thumbnailData === 'string' && v.thumbnailData.trim()
+              ? { thumbnailData: v.thumbnailData.trim() }
+              : {}),
+            ...(typeof v.accentGradient === 'string' && v.accentGradient.trim()
+              ? { accentGradient: v.accentGradient.trim().slice(0, 160) }
+              : {}),
+            ...(typeof v.channelSubscribers === 'number' &&
+            Number.isFinite(v.channelSubscribers) &&
+            v.channelSubscribers >= 0
+              ? { channelSubscribers: Math.round(v.channelSubscribers) }
+              : {}),
+            ...(typeof v.channelInstaFollowers === 'number' &&
+            Number.isFinite(v.channelInstaFollowers) &&
+            v.channelInstaFollowers >= 0
+              ? { channelInstaFollowers: Math.round(v.channelInstaFollowers) }
+              : {}),
+            updatedAt:
+              typeof v.updatedAt === 'number' && Number.isFinite(v.updatedAt)
+                ? v.updatedAt
+                : now,
+            ...(typeof v.bridgedToStoryAt === 'number' &&
+            Number.isFinite(v.bridgedToStoryAt)
+              ? { bridgedToStoryAt: v.bridgedToStoryAt }
+              : {}),
+          };
+        })
+        .filter((x): x is ShowbizTrendingItem => Boolean(x))
+        .slice(0, 24)
+    : undefined;
+
+  const VALID_RELEASE_TYPES = new Set<string>([
+    'single',
+    'mv',
+    'demo',
+    'live',
+    'ep',
+  ]);
+  const VALID_FAN_TONES = new Set<string>([
+    'fan',
+    'stan',
+    'netizen',
+    'hater',
+    'critic',
+    'npc',
+  ]);
+
+  const musicReleases: ShowbizMusicRelease[] | undefined = Array.isArray(
+    rec.musicReleases,
+  )
+    ? rec.musicReleases
+        .map((item, idx): ShowbizMusicRelease | null => {
+          if (!item || typeof item !== 'object') return null;
+          const r = item as Record<string, unknown>;
+          const title =
+            typeof r.title === 'string' ? r.title.trim().slice(0, 110) : '';
+          if (!title) return null;
+          const releaseType: ShowbizMusicReleaseType =
+            typeof r.releaseType === 'string' &&
+            VALID_RELEASE_TYPES.has(r.releaseType)
+              ? (r.releaseType as ShowbizMusicReleaseType)
+              : 'single';
+          const comments: ShowbizMusicComment[] = Array.isArray(r.comments)
+            ? r.comments
+                .map((cm, cIdx): ShowbizMusicComment | null => {
+                  if (!cm || typeof cm !== 'object') return null;
+                  const cObj = cm as Record<string, unknown>;
+                  const text =
+                    typeof cObj.text === 'string'
+                      ? cObj.text.trim().slice(0, 360)
+                      : '';
+                  if (!text) return null;
+                  const tone: ShowbizFanCommentTone =
+                    typeof cObj.tone === 'string' &&
+                    VALID_FAN_TONES.has(cObj.tone)
+                      ? (cObj.tone as ShowbizFanCommentTone)
+                      : 'fan';
+                  return {
+                    id:
+                      typeof cObj.id === 'string' && cObj.id.trim()
+                        ? cObj.id.trim()
+                        : `sb_mc_${idx}_${cIdx}_${now}`,
+                    authorName:
+                      typeof cObj.authorName === 'string' &&
+                      cObj.authorName.trim()
+                        ? cObj.authorName.trim().slice(0, 56)
+                        : 'Fan âm nhạc',
+                    authorHandle:
+                      typeof cObj.authorHandle === 'string' &&
+                      cObj.authorHandle.trim()
+                        ? cObj.authorHandle.trim().slice(0, 36)
+                        : '@fanmusic',
+                    tone,
+                    ...(typeof cObj.badgeLabel === 'string' &&
+                    cObj.badgeLabel.trim()
+                      ? { badgeLabel: cObj.badgeLabel.trim().slice(0, 32) }
+                      : {}),
+                    text,
+                    likes:
+                      typeof cObj.likes === 'number' &&
+                      Number.isFinite(cObj.likes)
+                        ? Math.max(0, Math.round(cObj.likes))
+                        : 0,
+                    ...(cObj.likedByMc ? { likedByMc: true } : {}),
+                    createdAt:
+                      typeof cObj.createdAt === 'number' &&
+                      Number.isFinite(cObj.createdAt)
+                        ? cObj.createdAt
+                        : now,
+                    ...(typeof cObj.storyTimeLabel === 'string' &&
+                    cObj.storyTimeLabel.trim()
+                      ? {
+                          storyTimeLabel: cObj.storyTimeLabel
+                            .trim()
+                            .slice(0, 40),
+                        }
+                      : {}),
+                    ...(cObj.isMc ? { isMc: true } : {}),
+                  };
+                })
+                .filter((x): x is ShowbizMusicComment => Boolean(x))
+                .slice(0, 80)
+            : [];
+          return {
+            id:
+              typeof r.id === 'string' && r.id.trim()
+                ? r.id.trim()
+                : `sb_rel_${idx}_${now}`,
+            title,
+            releaseType,
+            genre:
+              typeof r.genre === 'string' && r.genre.trim()
+                ? r.genre.trim().slice(0, 48)
+                : 'Pop / R&B',
+            artistName:
+              typeof r.artistName === 'string' && r.artistName.trim()
+                ? r.artistName.trim().slice(0, 64)
+                : 'Nghệ sĩ',
+            artistHandle:
+              typeof r.artistHandle === 'string' && r.artistHandle.trim()
+                ? r.artistHandle.trim().slice(0, 36)
+                : '@artist',
+            description:
+              typeof r.description === 'string'
+                ? r.description.trim().slice(0, 800)
+                : '',
+            ...(typeof r.coverAvatarData === 'string' &&
+            r.coverAvatarData.trim()
+              ? { coverAvatarData: r.coverAvatarData.trim() }
+              : {}),
+            ...(typeof r.coverPrompt === 'string' && r.coverPrompt.trim()
+              ? { coverPrompt: r.coverPrompt.trim().slice(0, 500) }
+              : {}),
+            viewsCount:
+              typeof r.viewsCount === 'number' && Number.isFinite(r.viewsCount)
+                ? Math.max(0, Math.round(r.viewsCount))
+                : 0,
+            likesCount:
+              typeof r.likesCount === 'number' && Number.isFinite(r.likesCount)
+                ? Math.max(0, Math.round(r.likesCount))
+                : 0,
+            sharesCount:
+              typeof r.sharesCount === 'number' &&
+              Number.isFinite(r.sharesCount)
+                ? Math.max(0, Math.round(r.sharesCount))
+                : 0,
+            ...(r.likedByMc ? { likedByMc: true } : {}),
+            ...(typeof r.trendingRank === 'number' &&
+            Number.isFinite(r.trendingRank) &&
+            r.trendingRank >= 1
+              ? { trendingRank: Math.min(100, Math.round(r.trendingRank)) }
+              : {}),
+            ...(typeof r.fanBuzzSummary === 'string' && r.fanBuzzSummary.trim()
+              ? { fanBuzzSummary: r.fanBuzzSummary.trim().slice(0, 200) }
+              : {}),
+            comments,
+            createdAt:
+              typeof r.createdAt === 'number' && Number.isFinite(r.createdAt)
+                ? r.createdAt
+                : now,
+            ...(typeof r.storyTimeLabel === 'string' && r.storyTimeLabel.trim()
+              ? { storyTimeLabel: r.storyTimeLabel.trim().slice(0, 48) }
+              : {}),
+            ...(typeof r.lastRefreshedAt === 'number' &&
+            Number.isFinite(r.lastRefreshedAt)
+              ? { lastRefreshedAt: r.lastRefreshedAt }
+              : {}),
+            ...(typeof r.bridgedToStoryAt === 'number' &&
+            Number.isFinite(r.bridgedToStoryAt)
+              ? { bridgedToStoryAt: r.bridgedToStoryAt }
+              : {}),
+          };
+        })
+        .filter((x): x is ShowbizMusicRelease => Boolean(x))
+        .slice(0, 40)
+    : undefined;
+
+  const VALID_NEWS_CATS = new Set<string>([
+    'drama',
+    'interview',
+    'music',
+    'fashion',
+    'industry',
+  ]);
+  const newsArticles: ShowbizNewsArticle[] | undefined = Array.isArray(
+    rec.newsArticles,
+  )
+    ? rec.newsArticles
+        .map((item, idx): ShowbizNewsArticle | null => {
+          if (!item || typeof item !== 'object') return null;
+          const a = item as Record<string, unknown>;
+          const headline =
+            typeof a.headline === 'string'
+              ? a.headline.trim().slice(0, 160)
+              : '';
+          if (!headline) return null;
+          const category: ShowbizNewsCategory =
+            typeof a.category === 'string' && VALID_NEWS_CATS.has(a.category)
+              ? (a.category as ShowbizNewsCategory)
+              : 'drama';
+          const bodyParagraphs = Array.isArray(a.bodyParagraphs)
+            ? a.bodyParagraphs
+                .map((p) => (typeof p === 'string' ? p.trim().slice(0, 600) : ''))
+                .filter(Boolean)
+                .slice(0, 12)
+            : [];
+          const relatedCharacters = Array.isArray(a.relatedCharacters)
+            ? a.relatedCharacters
+                .map((c) => (typeof c === 'string' ? c.trim().slice(0, 48) : ''))
+                .filter(Boolean)
+                .slice(0, 8)
+            : [];
+          return {
+            id:
+              typeof a.id === 'string' && a.id.trim()
+                ? a.id.trim()
+                : `sb_news_${idx}_${now}`,
+            headline,
+            subheadline:
+              typeof a.subheadline === 'string'
+                ? a.subheadline.trim().slice(0, 240)
+                : '',
+            category,
+            sourceOutlet:
+              typeof a.sourceOutlet === 'string' && a.sourceOutlet.trim()
+                ? a.sourceOutlet.trim().slice(0, 56)
+                : 'Showbiz Daily',
+            ...(typeof a.authorByline === 'string' && a.authorByline.trim()
+              ? { authorByline: a.authorByline.trim().slice(0, 64) }
+              : {}),
+            publishedLabel:
+              typeof a.publishedLabel === 'string' && a.publishedLabel.trim()
+                ? a.publishedLabel.trim().slice(0, 48)
+                : 'Vừa cập nhật',
+            readMinutes:
+              typeof a.readMinutes === 'number' &&
+              Number.isFinite(a.readMinutes)
+                ? Math.max(1, Math.min(20, Math.round(a.readMinutes)))
+                : 3,
+            bodyParagraphs:
+              bodyParagraphs.length > 0
+                ? bodyParagraphs
+                : [
+                    typeof a.subheadline === 'string' && a.subheadline.trim()
+                      ? a.subheadline.trim()
+                      : headline,
+                  ],
+            relatedCharacters,
+            ...(typeof a.quoteHighlight === 'string' && a.quoteHighlight.trim()
+              ? { quoteHighlight: a.quoteHighlight.trim().slice(0, 260) }
+              : {}),
+            ...(typeof a.thumbnailData === 'string' && a.thumbnailData.trim()
+              ? { thumbnailData: a.thumbnailData.trim() }
+              : {}),
+            ...(typeof a.thumbnailPrompt === 'string' &&
+            a.thumbnailPrompt.trim()
+              ? { thumbnailPrompt: a.thumbnailPrompt.trim().slice(0, 360) }
+              : {}),
+            ...(typeof a.accentGradient === 'string' && a.accentGradient.trim()
+              ? { accentGradient: a.accentGradient.trim().slice(0, 160) }
+              : {}),
+            viewsCount:
+              typeof a.viewsCount === 'number' && Number.isFinite(a.viewsCount)
+                ? Math.max(0, Math.round(a.viewsCount))
+                : 0,
+            ...(a.isBreaking ? { isBreaking: true } : {}),
+            createdAt:
+              typeof a.createdAt === 'number' && Number.isFinite(a.createdAt)
+                ? a.createdAt
+                : now,
+            ...(typeof a.bridgedToStoryAt === 'number' &&
+            Number.isFinite(a.bridgedToStoryAt)
+              ? { bridgedToStoryAt: a.bridgedToStoryAt }
+              : {}),
+          };
+        })
+        .filter((x): x is ShowbizNewsArticle => Boolean(x))
+        .slice(0, 30)
+    : undefined;
+
+  let creatorStats: ShowbizCreatorStats | undefined;
+  if (rec.creatorStats && typeof rec.creatorStats === 'object') {
+    const cs = rec.creatorStats as Record<string, unknown>;
+    const instaFollowers =
+      typeof cs.instaFollowers === 'number' &&
+      Number.isFinite(cs.instaFollowers)
+        ? Math.max(0, Math.round(cs.instaFollowers))
+        : 0;
+    const youtubeSubscribers =
+      typeof cs.youtubeSubscribers === 'number' &&
+      Number.isFinite(cs.youtubeSubscribers)
+        ? Math.max(0, Math.round(cs.youtubeSubscribers))
+        : 0;
+    creatorStats = {
+      instaFollowers,
+      ...(typeof cs.instaDelta === 'number' &&
+      Number.isFinite(cs.instaDelta) &&
+      cs.instaDelta !== 0
+        ? { instaDelta: Math.round(cs.instaDelta) }
+        : {}),
+      youtubeSubscribers,
+      ...(typeof cs.youtubeDelta === 'number' &&
+      Number.isFinite(cs.youtubeDelta) &&
+      cs.youtubeDelta !== 0
+        ? { youtubeDelta: Math.round(cs.youtubeDelta) }
+        : {}),
+      ...(typeof cs.fameTierLabel === 'string' && cs.fameTierLabel.trim()
+        ? { fameTierLabel: cs.fameTierLabel.trim().slice(0, 48) }
+        : {}),
+      ...(typeof cs.lastSyncedAt === 'number' &&
+      Number.isFinite(cs.lastSyncedAt)
+        ? { lastSyncedAt: cs.lastSyncedAt }
+        : {}),
+    };
+  }
+
+  const youtubeSubLeaderboard: ShowbizYoutubeChannelEntry[] | undefined =
+    Array.isArray(rec.youtubeSubLeaderboard)
+      ? rec.youtubeSubLeaderboard
+          .map((item, idx): ShowbizYoutubeChannelEntry | null => {
+            if (!item || typeof item !== 'object') return null;
+            const ch = item as Record<string, unknown>;
+            const name =
+              typeof ch.name === 'string' ? ch.name.trim().slice(0, 64) : '';
+            if (!name) return null;
+            return {
+              id:
+                typeof ch.id === 'string' && ch.id.trim()
+                  ? ch.id.trim()
+                  : `sb_yt_ch_${idx}`,
+              rank:
+                typeof ch.rank === 'number' && Number.isFinite(ch.rank)
+                  ? Math.max(1, Math.min(20, Math.round(ch.rank)))
+                  : idx + 1,
+              ...(typeof ch.prevRank === 'number' &&
+              Number.isFinite(ch.prevRank)
+                ? { prevRank: Math.max(1, Math.min(25, Math.round(ch.prevRank))) }
+                : {}),
+              name,
+              handle:
+                typeof ch.handle === 'string' && ch.handle.trim()
+                  ? ch.handle.trim().slice(0, 40)
+                  : '@channel',
+              category:
+                typeof ch.category === 'string' && ch.category.trim()
+                  ? ch.category.trim().slice(0, 36)
+                  : 'Âm nhạc & Giải trí',
+              subscribers:
+                typeof ch.subscribers === 'number' &&
+                Number.isFinite(ch.subscribers)
+                  ? Math.max(0, Math.round(ch.subscribers))
+                  : 0,
+              ...(typeof ch.subDelta === 'number' &&
+              Number.isFinite(ch.subDelta) &&
+              ch.subDelta !== 0
+                ? { subDelta: Math.round(ch.subDelta) }
+                : {}),
+              ...(typeof ch.instaFollowers === 'number' &&
+              Number.isFinite(ch.instaFollowers) &&
+              ch.instaFollowers >= 0
+                ? { instaFollowers: Math.round(ch.instaFollowers) }
+                : {}),
+              ...(ch.isMain ? { isMain: true } : {}),
+              ...(ch.isStoryNpc ? { isStoryNpc: true } : {}),
+              ...(ch.verified ? { verified: true } : {}),
+              ...(typeof ch.tierLabel === 'string' && ch.tierLabel.trim()
+                ? { tierLabel: ch.tierLabel.trim().slice(0, 36) }
+                : {}),
+              ...(typeof ch.avatarData === 'string' && ch.avatarData.trim()
+                ? { avatarData: ch.avatarData.trim() }
+                : {}),
+            };
+          })
+          .filter((x): x is ShowbizYoutubeChannelEntry => Boolean(x))
+          .slice(0, 20)
+      : undefined;
+
   return {
     contacts,
     dmThreads,
@@ -5333,6 +5833,25 @@ export function normalizeShowbizPhoneState(raw: unknown): ShowbizPhoneState {
     ...(customHandle ? { customHandle } : {}),
     ...(wallpaper ? { wallpaper } : {}),
     ...(economy ? { economy } : {}),
+    ...(trendingVideos ? { trendingVideos } : {}),
+    ...(typeof rec.lastTrendingUpdatedAt === 'number' &&
+    Number.isFinite(rec.lastTrendingUpdatedAt)
+      ? { lastTrendingUpdatedAt: rec.lastTrendingUpdatedAt }
+      : {}),
+    ...(musicReleases ? { musicReleases } : {}),
+    ...(newsArticles ? { newsArticles } : {}),
+    ...(typeof rec.lastNewsUpdatedAt === 'number' &&
+    Number.isFinite(rec.lastNewsUpdatedAt)
+      ? { lastNewsUpdatedAt: rec.lastNewsUpdatedAt }
+      : {}),
+    ...(creatorStats ? { creatorStats } : {}),
+    ...(youtubeSubLeaderboard && youtubeSubLeaderboard.length > 0
+      ? { youtubeSubLeaderboard }
+      : {}),
+    ...(typeof rec.lastYoutubeBoardUpdatedAt === 'number' &&
+    Number.isFinite(rec.lastYoutubeBoardUpdatedAt)
+      ? { lastYoutubeBoardUpdatedAt: rec.lastYoutubeBoardUpdatedAt }
+      : {}),
   };
 }
 

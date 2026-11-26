@@ -52,7 +52,7 @@ interface ShowbizBankBusinessAppProps {
 type BankActionDrawer = 'none' | 'record' | 'transfer' | 'new_venture';
 type BankInnerTab = 'ventures' | 'ledger';
 
-export const ShowbizBankBusinessApp: React.FC<ShowbizBankBusinessAppProps> = ({
+export const ShowbizBankBusinessApp: React.FC<ShowbizBankBusinessAppProps> = React.memo(({
   state,
   phone,
   economy,
@@ -60,7 +60,19 @@ export const ShowbizBankBusinessApp: React.FC<ShowbizBankBusinessAppProps> = ({
   onBridgeToStory,
   onShowBanner,
 }) => {
-  const mc = useMemo(() => getShowbizMcProfile(state), [state]);
+  const mc = useMemo(
+    () => getShowbizMcProfile(state),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      state.player,
+      state.companions,
+      state.activeCompanionId,
+      state.activeStoryCompanionId,
+      state.portraitBank?.portraits,
+      state.showbizPhone?.customDisplayName,
+      state.showbizPhone?.customHandle,
+    ],
+  );
   const [accountMode, setAccountMode] =
     useState<ShowbizBankAccountMode>('personal');
   const [innerTab, setInnerTab] = useState<BankInnerTab>('ventures');
@@ -812,4 +824,4 @@ export const ShowbizBankBusinessApp: React.FC<ShowbizBankBusinessAppProps> = ({
       )}
     </div>
   );
-};
+});

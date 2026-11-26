@@ -45,7 +45,7 @@ interface ShowbizChartsMarketAppProps {
   onShowBanner?: (text: string, type?: 'info' | 'err') => void;
 }
 
-const MiniSparkline: React.FC<{ points: number[]; positive: boolean }> = ({
+const MiniSparkline: React.FC<{ points: number[]; positive: boolean }> = React.memo(({
   points,
   positive,
 }) => {
@@ -82,9 +82,9 @@ const MiniSparkline: React.FC<{ points: number[]; positive: boolean }> = ({
       />
     </svg>
   );
-};
+});
 
-export const ShowbizChartsMarketApp: React.FC<ShowbizChartsMarketAppProps> = ({
+export const ShowbizChartsMarketApp: React.FC<ShowbizChartsMarketAppProps> = React.memo(({
   state,
   phone,
   economy,
@@ -92,7 +92,19 @@ export const ShowbizChartsMarketApp: React.FC<ShowbizChartsMarketAppProps> = ({
   onBridgeToStory,
   onShowBanner,
 }) => {
-  const mc = useMemo(() => getShowbizMcProfile(state), [state]);
+  const mc = useMemo(
+    () => getShowbizMcProfile(state),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      state.player,
+      state.companions,
+      state.activeCompanionId,
+      state.activeStoryCompanionId,
+      state.portraitBank?.portraits,
+      state.showbizPhone?.customDisplayName,
+      state.showbizPhone?.customHandle,
+    ],
+  );
   const [subTab, setSubTab] = useState<MarketSubTab>('billboard');
 
   // Release track form
@@ -781,4 +793,4 @@ export const ShowbizChartsMarketApp: React.FC<ShowbizChartsMarketAppProps> = ({
       )}
     </div>
   );
-};
+});

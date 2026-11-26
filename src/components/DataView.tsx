@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -143,7 +143,7 @@ function readStoredExportMode(): SaveExportMode {
   return 'optimized';
 }
 
-export function DataView({
+export const DataView = memo(function DataView({
   slots,
   turns,
   portraits,
@@ -1107,4 +1107,4 @@ export function DataView({
       </div>
     </section>
   );
-}
+});
